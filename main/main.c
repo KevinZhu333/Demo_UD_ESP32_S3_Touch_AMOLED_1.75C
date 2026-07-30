@@ -69,6 +69,7 @@ static app_ui_state_t app_ui_state = APP_UI_STATE_STARTING;
 static TickType_t recording_started_tick;
 static bool recording_cloud_active = false;
 static bool recording_local_only = false;
+static bool recorder_storage_error = false;
 static bool pending_status_available = false;
 static char pending_status_message[STATUS_MESSAGE_LEN];
 static char startup_error_message[STARTUP_ERROR_MESSAGE_LEN] = "Storage/audio startup failed";
@@ -190,7 +191,7 @@ static app_ui_state_t app_state_get(void)
     return state;
 }
 
-static void app_state_snapshot(app_ui_state_t *state, TickType_t *started_tick)
+static void app_state_snapshot(app_ui_state_t *state, TickType_t *started_tick, bool *storage_error)
 {
     app_state_lock();
     if (state)
@@ -201,6 +202,10 @@ static void app_state_snapshot(app_ui_state_t *state, TickType_t *started_tick)
     {
         *started_tick = recording_started_tick;
     }
+    if (storage_error)
+    {
+        *storage_error = recorder_storage_error;
+    }
     app_state_unlock();
 }
 
@@ -210,6 +215,7 @@ static void app_state_set_record_starting(void)
     app_ui_state = APP_UI_STATE_RECORD_STARTING;
     recording_cloud_active = false;
     recording_local_only = false;
+    recorder_storage_error = false;
     pending_status_available = false;
     app_state_unlock();
 }
@@ -220,6 +226,7 @@ static void app_state_set_error(void)
     app_ui_state = APP_UI_STATE_ERROR;
     recording_cloud_active = false;
     recording_local_only = false;
+    recorder_storage_error = false;
     pending_status_available = false;
     app_state_unlock();
 }
@@ -230,6 +237,7 @@ static void app_state_set_ready(void)
     app_ui_state = APP_UI_STATE_READY;
     recording_cloud_active = false;
     recording_local_only = false;
+    recorder_storage_error = false;
     pending_status_available = false;
     app_state_unlock();
 }
@@ -240,6 +248,7 @@ static void app_state_set_startup_error(void)
     app_ui_state = APP_UI_STATE_STARTUP_ERROR;
     recording_cloud_active = false;
     recording_local_only = false;
+    recorder_storage_error = false;
     pending_status_available = false;
     app_state_unlock();
 }
@@ -277,6 +286,7 @@ static esp_err_t finalize_recording_locked(uint32_t *saved_seconds)
     app_ui_state = ret == ESP_OK ? APP_UI_STATE_READY : APP_UI_STATE_ERROR;
     recording_cloud_active = false;
     recording_local_only = false;
+    recorder_storage_error = ret != ESP_OK;
     pending_status_available = false;
 
     if (ret == ESP_OK && saved_seconds)
@@ -286,12 +296,13 @@ static esp_err_t finalize_recording_locked(uint32_t *saved_seconds)
     return ret;
 }
 
-static void abort_recording_locked(const char *status)
+static void stop_failed_recording_locked(const char *status)
 {
-    audio_segment_recorder_abort();
+    (void)audio_segment_recorder_stop();
     app_ui_state = APP_UI_STATE_ERROR;
     recording_cloud_active = false;
     recording_local_only = false;
+    recorder_storage_error = true;
     app_status_post_locked(status);
 }
 
@@ -307,6 +318,7 @@ static void app_command_start_recording(void)
             app_ui_state = APP_UI_STATE_READY;
             recording_cloud_active = false;
             recording_local_only = false;
+            recorder_storage_error = false;
             pending_status_available = false;
             app_status_post_locked("Storage error");
         }
@@ -326,6 +338,7 @@ static void app_command_start_recording(void)
         recording_started_tick = xTaskGetTickCount();
         recording_cloud_active = cloud_active;
         recording_local_only = !cloud_active;
+        recorder_storage_error = false;
         pending_status_available = false;
         app_status_post_locked(cloud_active ? "Recording" : "Local only");
     }
@@ -337,7 +350,7 @@ static void app_command_start_recording(void)
 
     if (stale_command)
     {
-        audio_segment_recorder_abort();
+        (void)audio_segment_recorder_stop();
     }
     else
     {
@@ -537,10 +550,11 @@ static void audio_capture_task(void *pvParameters)
             continue;
         }
 
-        if (audio_segment_recorder_is_active())
+        esp_err_t segment_ret = audio_segment_recorder_write_pcm(raw_data, bytes_read);
+        if (segment_ret != ESP_OK)
         {
-            esp_err_t segment_ret = audio_segment_recorder_write_pcm(raw_data, bytes_read);
-            if (segment_ret != ESP_OK)
+            app_state_lock();
+            if (app_ui_state == APP_UI_STATE_RECORDING)
             {
                 audio_segment_recorder_stats_t stats;
                 audio_segment_recorder_get_stats(&stats);
@@ -550,14 +564,10 @@ static void audio_capture_task(void *pvParameters)
                          stats.local_gap_count,
                          stats.storage_overflow_count,
                          stats.queue_overflow_count);
-                app_state_lock();
-                if (app_ui_state == APP_UI_STATE_RECORDING)
-                {
-                    abort_recording_locked("Storage error");
-                }
-                app_state_unlock();
-                continue;
+                stop_failed_recording_locked("Storage error");
             }
+            app_state_unlock();
+            continue;
         }
     }
 }
@@ -568,7 +578,8 @@ static void status_timer_cb(lv_timer_t *timer)
 
     app_ui_state_t state = APP_UI_STATE_READY;
     TickType_t started_tick = 0;
-    app_state_snapshot(&state, &started_tick);
+    bool storage_error = false;
+    app_state_snapshot(&state, &started_tick, &storage_error);
 
     char pending_status[STATUS_MESSAGE_LEN];
     if (app_status_take(pending_status, sizeof(pending_status)))
@@ -605,7 +616,7 @@ static void status_timer_cb(lv_timer_t *timer)
     }
     else if (state == APP_UI_STATE_ERROR)
     {
-        set_status_text("Error");
+        set_status_text(storage_error ? "Storage error" : "Error");
     }
 
     refresh_recording_controls();
@@ -632,7 +643,7 @@ static void set_button_enabled(lv_obj_t *button, bool enabled)
 static void refresh_recording_controls(void)
 {
     app_ui_state_t state = APP_UI_STATE_READY;
-    app_state_snapshot(&state, NULL);
+    app_state_snapshot(&state, NULL, NULL);
 
     bool record_enabled = (state == APP_UI_STATE_READY) ||
                           (state == APP_UI_STATE_ERROR);
@@ -698,7 +709,7 @@ static void stop_button_event_cb(lv_event_t *event)
     {
         ESP_LOGE(TAG, "Recording finalize failed: %s", esp_err_to_name(ret));
         display_auto_off_force_on();
-        set_status_text("Error");
+        set_status_text("Storage error");
         refresh_recording_controls();
         return;
     }
@@ -984,6 +995,18 @@ void app_main(void)
         if (ret == ESP_OK)
         {
             app_heap_diag_log("after SPIFFS/audio init");
+        }
+    }
+    if (ret == ESP_OK)
+    {
+        ret = audio_segment_recorder_init();
+        if (ret != ESP_OK)
+        {
+            set_startup_error_message("Audio ring init", ret);
+        }
+        else
+        {
+            app_heap_diag_log("after audio ring/writer init");
         }
     }
     if (ret == ESP_OK)

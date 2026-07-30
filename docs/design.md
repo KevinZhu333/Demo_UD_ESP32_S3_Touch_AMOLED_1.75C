@@ -1,7 +1,7 @@
 # ESP32 Device-to-Cloud Audio Demo Design
 
 > **Status:** v1 · Partially implemented
-> **Date:** 2026-07-15
+> **Date:** 2026-07-30
 > **Role:** This document describes how the agreed demo contract in
 > [spec.md](spec.md) is or will be implemented. It does not redefine that
 > contract. Proposed changes are agreed first in [idea.md](idea.md), promoted
@@ -50,7 +50,9 @@ flowchart LR
     U["User: Start / Stop"] --> UI["Device UI state"]
     MIC["Board microphone + I2S"] --> CAP["High-priority capture task"]
     UI --> CAP
-    CAP --> ACTIVE["Active WAV on SPIFFS"]
+    CAP --> RING["Fixed 4 MiB PSRAM PCM ring"]
+    RING --> WRITER["Priority-5 segment writer"]
+    WRITER --> ACTIVE["Active WAV on SPIFFS"]
     ACTIVE -->|"close header + metadata"| CLOSED["Durable closed segment"]
     CLOSED --> Q["Sequential uploader"]
     Q -->|"HTTP POST over Wi-Fi"| API["Minimal FastAPI receiver"]
@@ -60,10 +62,11 @@ flowchart LR
     Q -->|"after ACK: delete WAV, then metadata"| CLOSED
 ```
 
-While the uploader handles segment *N*, the capture task writes segment
-*N + 1*. The active file is never put on the upload queue. The receiver returns
-a normal JSON acknowledgment only after it has accepted the complete WAV and
-written its artifacts.
+While the uploader handles segment *N*, the writer drains PSRAM into segment
+*N + 1* and the capture task continues publishing complete I2S blocks. The
+active file is never put on the upload queue. The receiver returns a normal
+JSON acknowledgment only after it has accepted the complete WAV and written
+its artifacts.
 
 ### Required topology
 
@@ -149,23 +152,32 @@ error` presentation and G7/G9 completion gate are also missing.
 ### Required lifecycle
 
 1. Start creates a unique run ID, resets the run's segment index to 1, and
-   opens a WAV with a placeholder 44-byte header.
+   opens a WAV with a placeholder 44-byte header. Before Start is made
+   available, firmware startup must have allocated the fixed PSRAM ring and
+   created its writer; failure leaves the device in a visible startup error
+   with no internal-RAM fallback.
 2. The I2S task continuously drains the microphone. During the session, a
    buffer becomes admitted only when its recorder write acquires the
-   recorder/session lock; outside the session, drained PCM is discarded.
-3. At the fixed segment boundary, the device rewrites the WAV header, flushes
-   and closes the file, persists its upload metadata, and makes it eligible for
-   upload.
-4. The next segment opens immediately and receives the next sample exactly
-   once. Word boundaries do not affect segmentation.
+   recorder/session lock, finds admission open and a free ring slot, and
+   publishes one complete 4,096-byte block. Outside the session, drained PCM is
+   discarded.
+3. The priority-5 writer consumes published ring slots in FIFO order. It
+   performs the SPIFFS capacity check and append without the recorder/session
+   lock, then advances the tail only after the complete block write succeeds.
+4. At the fixed segment boundary, the writer rewrites the WAV header, flushes
+   and closes the file, persists its upload metadata, makes it eligible for
+   upload, and opens the next placeholder. Capture continues to publish while
+   those operations run. Word boundaries do not affect segmentation.
 5. Stop takes the same recorder/session lock. A buffer whose recorder write
-   acquired it first may finish, including any rotation it triggers. Once Stop
-   acquires the lock, no later buffer is admitted; it finalizes admitted PCM as
-   a nonempty final partial segment when any exists, otherwise removes the
-   zero-data placeholder, marks the recorder inactive, and then releases the
-   lock. A buffer already read from I2S but not admitted, and all later buffers,
-   is discarded and is never persisted or transmitted. The I2S task may
-   continue draining in this discard-only mode while uploads finish.
+   acquired it first may finish its PSRAM publication. Once Stop acquires the
+   lock, no later buffer is admitted. Stop closes admission and captures its
+   monotonic timestamp under that lock, then releases it, wakes the writer, and
+   waits. The writer drains every successfully published block in FIFO order,
+   finalizes a nonempty partial or removes the zero-data placeholder, and
+   returns the latched result. A buffer already read from I2S but not admitted,
+   and all later buffers, is discarded and is never persisted or transmitted.
+   The I2S task may continue draining in this discard-only mode while uploads
+   finish.
 
 ### Current implementation
 
@@ -173,8 +185,21 @@ The capture task reads 1,024 stereo PCM frames per I2S call at priority 7,
 including while no recording session is active. Its acquisition of the
 recorder/session mutex inside the recorder write is the exact PCM-admission
 boundary; a Stop that acquires that mutex first makes the later write reject
-the buffer without persistence. The segment recorder writes admitted buffers
-to SPIFFS and rotates after accumulated PCM reaches the configured threshold of
+the buffer without persistence. Its admitted work is limited to bounded
+validation, that short mutex, one 4,096-byte copy into a fixed PSRAM slot,
+head/count updates, and a direct task notification. It performs no capacity
+query, allocation, filesystem operation, rotation, or per-buffer log.
+
+The PSRAM ring is one contiguous 4,194,304-byte allocation with 1,024 fixed
+slots, or 65.536 seconds at the current format. It is allocated with explicit
+external-RAM capabilities and never falls back to internal RAM. A single
+priority-5 writer selects the tail while the count still includes it, releases
+the recorder/session mutex for capacity checks and all file/metadata I/O, and
+advances the tail and count only after one complete successful append. The
+priority-7 capture task remains above the priority-6 display worker and every
+other application-controlled task.
+
+The writer rotates after accumulated PCM reaches the configured threshold of
 `CONFIG_AUDIO_SEGMENT_SECONDS * 64,000` bytes. Each admitted buffer is 1,024
 stereo PCM frames, or 4,096 bytes and 64 ms. At the required 10.000-second
 target, 156 buffers contain 638,976 bytes and 9.984 seconds, so rotation occurs
@@ -207,9 +232,10 @@ sidecar. The metadata records run ID, index, nominal start time, byte count,
 duration, gap/overflow counters, and its initial retry count.
 
 A short-held storage mutex protects active-path and upload-path reservations.
-The recorder mutex is acquired before the storage mutex when both are needed;
-the storage mutex is not held during PCM writes, WAV/metadata syncing and
-validation, hashing, Wi-Fi waits, or HTTP. Start rejects with
+No capacity check, PCM append, WAV/metadata sync or validation, file
+open/close, hashing, Wi-Fi wait, or HTTP call runs while the recorder/session
+mutex is held. The storage mutex is not held during PCM writes, WAV/metadata
+syncing and validation, hashing, Wi-Fi waits, or HTTP. Start rejects with
 `ESP_ERR_INVALID_STATE` while any segment WAV, canonical or temporary sidecar,
 or upload reservation remains. Segment filenames are index-only and the index
 resets for each accepted Start, but this gate prevents reuse while an earlier
@@ -228,9 +254,11 @@ session_event=stopped stop_monotonic_ms=<n> run_id=<id> session_duration_ms=<n> 
 
 The explicit monotonic fields, captured from the same device clock, are the
 normative event times; ESP-IDF log prefixes provide a corroborating trace. The
-Stop-boundary record is emitted after Stop acquires the recorder/session lock
-and before finalization. Structured counts are emitted only for finalized and
-matching-ACK events from the current run, with
+Stop-boundary timestamp is captured after Stop acquires the recorder/session
+lock and before finalization; its record is emitted immediately after that
+short lock is released and before the explicit writer wake. Structured counts
+are emitted only for finalized and matching-ACK events from the current run,
+with
 `pending_count = finalized_count - acked_count`; recovery ACKs from an older
 run do not mutate those counters. The cleanup record is emitted only after the
 WAV and sidecars are gone and the upload reservation is released. Consequently
@@ -240,11 +268,11 @@ the first WAV opens successfully through the instant Stop acquires the
 recorder/session lock, before final-partial finalization.
 
 The lifecycle is **implemented in source**, including the exact Stop boundary,
-final-partial closure, and evidence records, but boundary continuity, audio
-quality, end-to-end duration agreement, filesystem durability, and concurrent
-Wi-Fi behavior remain **unverified on hardware**. The buffer-aligned full-file
-duration is deterministic in source, but because header rewrite and rotation still
-execute in the capture task, the physical no-gap test is deciding evidence.
+FIFO PSRAM publication/drain topology, final-partial closure, and evidence
+records, but boundary continuity, audio quality, end-to-end duration agreement,
+filesystem durability, and concurrent Wi-Fi behavior remain **unverified on
+hardware**. The buffer-aligned full-file duration is deterministic in source;
+the physical no-gap/listening run remains deciding evidence.
 
 ## 5. Wi-Fi and sequential uploader
 
@@ -430,8 +458,22 @@ demo.
 | Matching ACK | Delete the acknowledged WAV and sidecars to release storage, then release the reservation. | **Implemented (F2).** WAV-first cleanup retries without another POST if any deletion fails. |
 | Reboot with closed segments | Resume from persisted metadata after Wi-Fi returns. | **Partial / Unverified.** Canonical recovery and valid temporary-sidecar promotion exist, but physical reboot is unverified and filesystem-wide power-loss corruption recovery is unresolved. |
 | Power loss with active segment | Recovery is not required for this demo. | The active WAV is outside closed-segment durability, has no finalized metadata, and is never uploaded as-is. |
-| Storage reserve exhausted | Stop capture and show a visible error; never reduce quality or delete audio. | **Partial.** The 64 KB reserve and visible `Storage error` exist, but the current abort path removes the unfinished active WAV; physical behavior is unverified. |
+| Storage reserve or PSRAM ring exhausted | Stop capture and show a visible error; never reduce quality, overwrite buffered PCM, or delete older audio. | **Implemented / Unverified (F6).** Admission closes, the first error is latched, valid published blocks drain/finalize in order where storage remains usable, and the UI enters `Storage error`; physical behavior is unverified. |
 | Stop with pending files | End session recording at the F8 lock boundary; continue discard-only I2S draining and pending uploads; show stopped until the G7 cleanup gate passes. | Recorder boundary/upload continuation implemented; UI progression missing. |
+
+Ring-full and asynchronous writer failures use the same coordinated terminal
+path as Stop rather than the old destructive abort. Ring full never overwrites
+the tail: it closes admission, increments `local_gap_count` and
+`storage_overflow_count`, drains all already-published blocks, finalizes valid
+PCM, and returns the latched failure. A writer I/O failure closes admission at
+the first error. If the active prefix is still valid, the writer attempts to
+finalize that prefix; if a write or finalization made the active WAV
+untrustworthy, it closes the file without metadata or enqueue. The failed tail
+and later published slots remain counted and are not reused during that boot.
+Earlier finalized segments remain under the existing acknowledgment-driven
+durability rules. The capture loop observes the latched result on its next
+Recording iteration and enters the visible error path even though admission is
+already closed.
 
 ### F7 outage storage budget
 
@@ -500,8 +542,9 @@ verification evidence; it is not exempt as tooling-only work.
 
 | Work | Current task | Priority | Role |
 | --- | --- | ---: | --- |
-| I2S read and segment write/rotation | `audio_capture` | 7 | Highest application-controlled priority; drains I2S and feeds the recorder. |
+| I2S read and PSRAM publication | `audio_capture` | 7 | Highest application-controlled priority; drains I2S and publishes one complete block through the short admission boundary. |
 | Rendering, timers, and touch dispatch | `lvgl` | 6 | ESP LVGL adapter worker. |
+| SPIFFS append, rotation, and in-session finalization | `audio_writer` | 5 | Sole PSRAM-ring consumer and active-WAV writer. |
 | Start command and recorder initialization | `app_cmd` | 4 | Keeps storage setup out of the LVGL click callback. |
 | Sequential upload | `seg_upload` | 3 | Hashes and sends closed WAVs only. |
 | Application network orchestration | `defer_net`, `wifi_retry` | 3 | Starts Wi-Fi/recovery and schedules reconnect attempts. |
@@ -509,29 +552,37 @@ verification evidence; it is not exempt as tooling-only work.
 These are application-created or application-configured tasks; the ordering
 does not describe or constrain ESP-IDF's internal Wi-Fi, TCP/IP, or system-task
 priorities. The listed tasks are not core-pinned. A recorder mutex protects
-active-file state and statistics. A storage mutex protects only namespace
-checks and active/upload path reservations; the fixed order when both are
-required is recorder mutex, then storage mutex. The uploader reserves and
-revalidates a candidate before it reads the WAV, so an active path cannot
-become upload-eligible during hashing or transport. The storage mutex is not
-held during PCM writes, filesystem syncing/validation, hashing, Wi-Fi waits,
-or HTTP.
+the short admission state, ring indexes/count, latched writer result, and
+statistics. The writer uses that mutex only for short state/statistics work,
+including selecting or releasing a ring slot; the selected tail remains
+counted during its I/O. A storage mutex protects only namespace checks and
+active/upload path reservations. The uploader reserves and revalidates a
+candidate before it reads the WAV, so an active path cannot become
+upload-eligible during hashing or transport. Neither the recorder mutex nor
+storage mutex is held during PCM writes, filesystem syncing/validation,
+hashing, Wi-Fi waits, or HTTP.
 
-Storage, the audio codec/I2S path, and the capture task are initialized before
-the deferred network task can start Wi-Fi or pending uploads. Within the
-recorder, its mutexes, storage mutex, and wake queue are created before the
-uploader task. These startup dependencies and the task table make B5's
-application-controlled priority mechanically inspectable.
+Storage and the audio codec/I2S path initialize first. Firmware then allocates
+the exact 4 MiB ring from PSRAM and creates `audio_writer` before the Start
+button becomes available, before `audio_capture`, and before the deferred
+network task can start Wi-Fi or pending uploads. Allocation or writer-task
+failure produces a visible startup error and creates no internal-RAM fallback.
+Within the recorder, its mutexes, Stop semaphore, ring, writer notification,
+and unchanged upload wake queue exist before the uploader task. These startup
+dependencies and the task table make B5's application-controlled priority and
+resource order mechanically inspectable. The fixed allocation is the targeted
+J5 correction for the measured SPIFFS-stall defect, not a general memory or
+power optimization.
 
-B5 nevertheless remains **Partial / Unverified** until a live loaded run shows
+B5 is **Implemented / Unverified** in source and build, but remains unverified
+until a live loaded run shows
 all four objective outcomes: the listed priority ordering remains in effect;
 capture and recorder resources initialize before uploader startup; there are
 zero I2S read, recorder write, and capture-resource allocation failures; and
 the terminal same-run `local_gap_count` and `storage_overflow_count` are both
 zero. Heap diagnostic logs are supporting context, not a substitute for those
-pass conditions or an additional arbitrary threshold. Filesystem rotation
-still occurs in the capture task, so K4/K5 boundary and concurrency evidence is
-deciding.
+pass conditions or an additional arbitrary threshold. K4/K5 boundary and
+concurrency evidence remains deciding.
 
 ## 10. Configuration and secret boundaries
 
@@ -595,7 +646,7 @@ reservations at run start. Use these reproducible procedures:
 
 | Check | Procedure and pass condition |
 | --- | --- |
-| B5 | Inspect the live task list and startup log: capture priority is strictly above every application-controlled display, command, network-orchestration, and upload task, and I2S/recorder/buffer/task resources initialize before uploader startup. During concurrent display, rotation, and upload load, observe no I2S read, recorder write, or capture-resource allocation failure. The terminal same-run metadata/summary must report `local_gap_count == 0` and `storage_overflow_count == 0`; repeat the K4 and K5 checks under that load. |
+| B5 | Inspect the live task list and startup log: capture is priority 7, the PSRAM writer is priority 5, capture remains strictly above every application-controlled display, command, network-orchestration, and upload task, and I2S plus the exact 4 MiB PSRAM ring, recorder synchronization, writer, and capture task initialize before uploader/network startup. During concurrent display, rotation, and upload load, observe no I2S read, ring allocation/publication, writer, recorder, or capture-task failure. The terminal same-run metadata/summary must report `local_gap_count == 0` and `storage_overflow_count == 0`; repeat the K4 and K5 checks under that load. |
 | E8 | For each nominal full segment in the normal-Wi-Fi run, pair the same-run/index `segment_event=finalized` and `segment_event=acked` records. Subtract their `event_monotonic_ms` values; every finalize-to-matching-ACK interval is less than 10 seconds. |
 | G5 / E9 | While Wi-Fi remains connected and capture continues, force one retryable HTTP or mismatched-ACK failure for a known segment. Its WAV and canonical sidecar remain, its pending count stays nonzero, and `Upload error` appears without leaving the current lifecycle state. The indicator remains through retries and clears only when that same segment receives its matching ACK. The current UI is expected to fail until the deferred UI phase. |
 | F7 | Before K8, use the boot `esp_spiffs_info` record to verify usable free space is at least 5,210,464 bytes and inspect that no segment artifacts or reservations pre-exist. Raw partition size is not a pass condition; K8 is the deciding live capacity test. |
@@ -625,8 +676,9 @@ uploads it. Separately inject a mount failure without running the destructive
 target; require the visible startup error and compare the storage partition
 before and after to prove it was unchanged.
 
-After raising capture to priority 7, inspect the live application task
-priorities and repeat K4, K5, and K9 under concurrent display and upload load.
+With the priority-7 capture/priority-5 writer topology, inspect the live
+application task priorities and repeat K4, K5, and K9 under concurrent display,
+rotation, and upload load.
 For G7/G9, physically Stop with work pending and require `Stopped · uploading
 N` while ACKs remain. When an ACK reduces `pending_count` to zero but artifacts
 or a reservation remain, require `Stopped · finalizing`, not Complete. Only
@@ -645,16 +697,18 @@ evidence and every K1-K9 condition needs physical-board evidence.
 | Area | Status | Evidence or gap |
 | --- | --- | --- |
 | Board, display, microphone/I2S, SPIFFS initialization | **Implemented / Unverified** | Current source builds under ESP-IDF 6.0; capture quality and runtime behavior still require the board. |
-| PCM WAV creation, Stop boundary, and nominal 10-second rotation | **Implemented / Unverified** | Whole-buffer rotation deterministically closes full segments at 10.048 seconds/643,072 PCM bytes and records actual duration; boundary quality is untested physically. |
+| PSRAM ring and writer startup | **Implemented / Unverified** | Startup requests exactly 4 MiB with external-RAM capabilities, creates the priority-5 writer before capture/network/upload, and visibly blocks Start on failure without fallback; allocation and task order need board evidence. |
+| PCM WAV creation, Stop boundary, and nominal 10-second rotation | **Implemented / Unverified** | The writer drains FIFO blocks and deterministically closes full segments at 10.048 seconds/643,072 PCM bytes while capture publishes independently; boundary quality and exact F8 timing are untested physically. |
 | STA Wi-Fi and reconnect | **Implemented / Partial** | Event-driven connection exists; UI starts Ready before connection and Start is not gated. |
-| Capture priority / B5 | **Partial / Unverified** | Source ordering and initialization dependencies are defined; zero I2S/write/allocation failures and zero terminal gap/overflow counters under live concurrent load are not proven. |
+| Capture priority / B5 | **Implemented / Unverified** | Priority-7 capture performs only fixed-slot PSRAM admission, above priority-6 display and the priority-5 writer; zero I2S/publication/write/allocation failures and zero terminal gap/overflow counters under live concurrent load are not proven. |
+| Storage/ring failure / F6 | **Implemented / Unverified** | Ring full and asynchronous writer failures latch the first result, close admission, coordinate drain/finalization where valid, preserve finalized audio, avoid unfinished enqueue, and surface `Storage error`; board fault behavior is unverified. |
 | Sequential upload and closed-file isolation | **Implemented / Unverified** | One worker treats the eight-entry queue only as a wake hint and authoritatively scans the filesystem's lowest pending index through strict validation, reservations, ACK matching, and cleanup; live ordering and active-file exclusion need physical proof. |
 | Finalized retention / F1 | **Partial / Unverified** | Closed-only source retention and cleanup gating exist; filesystem/power-loss behavior and physical pre-ACK retention evidence remain incomplete. |
 | ACK-driven deletion / F2 | **Implemented** | Matching ACK invokes WAV-first sidecar cleanup; deletion retries without reposting and releases the reservation only after success. |
 | Retry metadata and interrupted commit recovery | **Implemented / Unverified** | Canonical metadata is write-once, retries update RAM/headers, and a valid temporary sidecar can be promoted; failure/reboot behavior needs physical proof. |
 | Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | Scanning/recovery and non-formatting mount failure exist, but filesystem-wide power-loss corruption recovery and physical reboot/preservation evidence remain incomplete. |
 | Sixty-second outage capacity / F7 | **Partial / Unverified** | The 5,210,464-byte usable-free-space budget fits below the 7 MiB raw partition, but boot-reported usable space and the K8 hardware outage/catch-up run are required. |
-| Lifecycle evidence | **Implemented / Unverified** | Current-run finalize/ACK counts, distinct cleanup, and monotonic Stop-duration records exist; no complete physical log set is recorded. |
+| Lifecycle evidence | **Implemented / Unverified** | Current-run finalize/ACK counts, distinct cleanup, mutex-captured Stop duration, and coordinated writer completion exist; no complete physical log set is recorded. |
 | Minimal receiver | **Implemented** | Route, fail-closed token validation, idempotence, artifacts, summaries, conflict handling, and the injective/path-safe run-directory mapping with exact identity and length checks are receiver-tested. |
 | Start/Stop-only interface | **Implemented** | No Play or local playback path remains. |
 | Wi-Fi status and upload counts | **Partial** | Recorder counters exist, but the UI does not show Wi-Fi, uploaded, or pending values. |
@@ -675,6 +729,7 @@ evidence and every K1-K9 condition needs physical-board evidence.
 | HTTP files instead of WebSockets | Playable artifacts, simple retries and debugging | Roughly one request every 10 seconds, not sample-level live latency |
 | Uncompressed WAV/PCM | No codec risk and universal cloud readability | About 640 KB per nominal segment |
 | Nominal 10-second whole-buffer segments | Frequent feedback without splitting admitted buffers | Current full segments are 10.048 seconds; may cut through words |
+| Fixed 4 MiB PSRAM ring with one writer | Removes SPIFFS latency from priority-7 capture and absorbs ordinary uploader contention | Reserves 4 MiB for the demo and stops visibly instead of resizing or falling back |
 | One sequential uploader with advisory wake queue | Authoritative lowest-index ordering and simple ownership | No parallel upload acceleration |
 | SPIFFS plus metadata sidecars | Reboot-visible queue and a bounded 60-second budget without another service | Usable-space boot proof and K8 remain; strict session gating and filesystem-level power-loss risk persist |
 | Filesystem FastAPI receiver | Easy inspection and playback | One-device demo only; no production retention or scaling |
@@ -693,18 +748,18 @@ requirements.
 | A4 | Sections 1, 2, 11 | Board support implemented; physical proof unverified |
 | B1, B3, B4 | Sections 4, 11 | Unverified listening/format decisions |
 | B2 | Sections 1, 4, 6 | Implemented 16 kHz, PCM16, two-channel path |
-| B5 | Sections 9, 11, 12 | Partial/unverified; priorities and initialization order are inspectable, but the defined zero-failure/zero-terminal-counter live-load procedure has not passed |
-| B6, B7 | Sections 4, 9, 11 | Unverified on hardware |
+| B5 | Sections 4, 9, 11, 12 | Implemented/unverified; priority-7 fixed-slot capture, priority-5 writer, and pre-network resource order are inspectable, but the zero-failure/zero-terminal-counter live-load procedure has not passed |
+| B6, B7 | Sections 4, 9, 11 | PSRAM decoupling and FIFO rotation are implemented; audible continuity and exact boundary behavior remain unverified on hardware |
 | B8 | Sections 1, 13 | Implemented by absence of DSP |
 | C1, C5 | Sections 1, 4, 13 | Implemented uncompressed first proof |
 | C2, C3, C4 | Sections 1, 13 | Future gates only; no codec is present |
 | D1, D8 | Sections 4, 10 | Nominal whole-buffer target implemented: 10.048-second/643,072-byte full files, actual duration metadata, nominal index-derived starts |
-| D2, D3, D5, D7 | Sections 4, 11 | Lifecycle exists; boundary and duration decision unverified |
+| D2, D3, D5, D7 | Sections 4, 11 | FIFO writer lifecycle and unchanged duration decision are implemented; physical boundary continuity is unverified |
 | D4 | Sections 4, 5, 9 | Closed-only durability, strict validation, and reservations implemented; physical active/unfinished-WAV exclusion unverified |
-| D6 | Sections 4, 6, 8 | Recorder-lock Stop boundary and final-partial closure implemented; physical behavior unverified |
+| D6 | Sections 4, 6, 8 | Stop closes admission, waits for the FIFO writer, and finalizes the nonempty partial or removes the placeholder; physical behavior unverified |
 | E1, E2 | Sections 5, 10 | Implemented STA auto-connect configuration |
 | E3 | Sections 3, 12 | Partial; Start gating is missing |
-| E4, E5, E7 | Sections 5, 8, 9 | Authoritative lowest-index filesystem selection and closed-only validation are implemented; live concurrent ordering proof is unverified |
+| E4, E5, E7 | Sections 4, 5, 8, 9 | Capture/writer decoupling plus authoritative lowest-index filesystem selection and closed-only validation are implemented; live concurrent ordering proof is unverified |
 | E9 | Sections 3, 4, 5, 8, 11 | File retention/retry is implemented; the required persistent orthogonal `Upload error` UI and physical failure procedure remain partial/unverified |
 | E6 | Sections 2, 6 | Implemented HTTP POST only |
 | E8 | Sections 5, 11 | Timestamp procedure defined; deterministic normal-Wi-Fi finalize-to-ACK limit unverified physically |
@@ -714,9 +769,9 @@ requirements.
 | F3 | Sections 5, 8, 12 | Partial/unverified; canonical/tmp recovery and non-formatting mount failure exist, but filesystem-wide corruption recovery and physical reboot evidence remain incomplete |
 | F4 | Section 8 | Intentional demo limitation |
 | F5 | Sections 4, 5, 8, 12 | Partial/unverified; reservations, Start gating, and ambiguous-artifact preservation prevent silent reuse, but filesystem-wide corruption and physical preservation evidence remain |
-| F6 | Sections 8, 12 | Partial; visible error exists, but abort removes the unfinished active WAV |
+| F6 | Sections 8, 12 | Implemented/unverified; ring/storage failure closes admission, preserves earlier finalized audio and buffered ownership, avoids unfinished enqueue/destructive abort, and surfaces `Storage error`; physical behavior is unverified |
 | F7 | Sections 8, 11, 12 | Partial/unverified; 5,210,464-byte usable-space budget is defined below the 7 MiB raw partition, but boot usable-space proof and K8 remain |
-| F8 | Sections 3, 4, 8 | Exact recorder-lock admission boundary and discard-only continuous I2S implemented; physical timing and UI progression remain unverified/partial |
+| F8 | Sections 3, 4, 8 | Exact mutex-protected PSRAM publication boundary, writer drain, and discard-only continuous I2S are implemented; physical timing and UI progression remain unverified/partial |
 | G1, G2 | Sections 3, 12 | Implemented Start/Stop only; playback absent |
 | G3, G5, G6, G7 | Sections 3, 11, 12 | Required uploading/finalizing/Complete lifecycle and orthogonal Upload-error behavior are decision-complete; UI implementation and physical evidence are missing |
 | G4, G8 | Sections 3, 12 | Implemented in code; display behavior unverified physically |
@@ -728,9 +783,9 @@ requirements.
 | I1, I2 | Section 10 | Implemented local ESP-IDF configuration; no provisioning UI |
 | I3 | Sections 10, 12 | Partial; tokens are fail-closed and not logged, but the configured SSID is logged |
 | I4 | Sections 6, 10, 11 | Implemented demo-token boundary with fail-closed receiver tests |
-| I5, I6 | Sections 3, 4, 8 | Exact Stop/discard boundary and awake Recording indicator implemented; physical behavior unverified |
+| I5, I6 | Sections 3, 4, 8 | Exact Stop/publication boundary, coordinated drain, discard behavior, and awake Recording indicator are implemented; physical behavior unverified |
 | I7, I8 | Sections 7, 10 | Implemented raw-audio/manual-retention demo boundary |
-| J1, J2, J3, J5 | Sections 1, 13 | Fixed scope constraints; no battery/Bluetooth optimization |
+| J1, J2, J3, J5 | Sections 1, 9, 13 | Fixed scope constraints; the exact PSRAM ring is the targeted core-loop correction, with no broader battery, Bluetooth, memory, or power optimization |
 | J4 | Section 11 | Unverified; physical board is mandatory |
 | K1, K2, K3, K4 | Section 11 | Objective duration, terminal-set, summed-duration, and every-boundary listening procedures are defined; primary-run evidence is unverified |
 | K5, K6, K7 | Sections 5, 8, 11 | Objective live-upload and lifecycle-event count/timing procedures are defined; physical evidence is unverified |

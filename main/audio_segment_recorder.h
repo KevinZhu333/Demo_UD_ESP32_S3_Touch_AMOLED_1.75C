@@ -21,6 +21,7 @@ typedef struct {
     char run_id[96];
 } audio_segment_recorder_stats_t;
 
+esp_err_t audio_segment_recorder_init(void);
 esp_err_t audio_segment_recorder_start(void);
 esp_err_t audio_segment_recorder_start_pending_uploads(void);
 esp_err_t audio_segment_recorder_write_pcm(const void *data, size_t len);

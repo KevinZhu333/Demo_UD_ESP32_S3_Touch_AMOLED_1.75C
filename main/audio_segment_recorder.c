@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_spiffs.h"
@@ -44,6 +45,11 @@ _Static_assert(SEGMENT_LONGEST_SPIFFS_NAME_LEN <= CONFIG_SPIFFS_OBJ_NAME_LEN - 1
 #define SEGMENT_UPLOAD_HTTP_TIMEOUT_MS 30000
 #define SEGMENT_UPLOAD_CHUNK_BYTES 2048
 #define SEGMENT_ACK_MAX_BYTES 2048
+#define PCM_RING_SLOT_BYTES 4096
+#define PCM_RING_SLOT_COUNT 1024
+#define PCM_RING_BYTES (PCM_RING_SLOT_BYTES * PCM_RING_SLOT_COUNT)
+#define SEGMENT_WRITER_TASK_STACK_SIZE 8192
+#define SEGMENT_WRITER_TASK_PRIORITY 5
 #define WAV_HEADER_SIZE 44
 #define WAV_PCM_FORMAT 1
 #define SAMPLE_RATE 16000
@@ -78,6 +84,14 @@ static SemaphoreHandle_t segment_mutex;
 static SemaphoreHandle_t storage_mutex;
 static QueueHandle_t upload_queue;
 static TaskHandle_t upload_task_handle;
+static SemaphoreHandle_t writer_stop_semaphore;
+static TaskHandle_t writer_task_handle;
+static uint8_t *pcm_ring;
+static uint32_t ring_head;
+static uint32_t ring_tail;
+static uint32_t ring_count;
+static bool accepting;
+static esp_err_t writer_result = ESP_OK;
 static portMUX_TYPE runtime_init_spinlock = portMUX_INITIALIZER_UNLOCKED;
 static bool runtime_objects_initializing;
 static bool runtime_objects_ready;
@@ -89,6 +103,8 @@ static bool recorder_active;
 static bool upload_task_started;
 static int64_t session_start_time_us = -1;
 static audio_segment_recorder_stats_t recorder_stats;
+
+static void segment_writer_task(void *pvParameters);
 
 static void put_le16(uint8_t *dest, uint16_t value)
 {
@@ -202,13 +218,48 @@ static esp_err_t ensure_runtime_objects(void)
 
         SemaphoreHandle_t new_segment_mutex = xSemaphoreCreateMutex();
         SemaphoreHandle_t new_storage_mutex = xSemaphoreCreateMutex();
+        SemaphoreHandle_t new_writer_stop_semaphore = xSemaphoreCreateBinary();
         QueueHandle_t new_upload_queue =
             xQueueCreate(SEGMENT_UPLOAD_QUEUE_LEN, sizeof(upload_segment_t));
+        uint8_t *new_pcm_ring =
+            heap_caps_malloc(PCM_RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         esp_err_t ret = new_segment_mutex != NULL &&
                                 new_storage_mutex != NULL &&
+                                new_writer_stop_semaphore != NULL &&
+                                new_pcm_ring != NULL &&
                                 new_upload_queue != NULL
                             ? ESP_OK
                             : ESP_ERR_NO_MEM;
+
+        if (ret == ESP_OK)
+        {
+            segment_mutex = new_segment_mutex;
+            storage_mutex = new_storage_mutex;
+            writer_stop_semaphore = new_writer_stop_semaphore;
+            upload_queue = new_upload_queue;
+            pcm_ring = new_pcm_ring;
+            ring_head = 0;
+            ring_tail = 0;
+            ring_count = 0;
+            accepting = false;
+            writer_result = ESP_OK;
+
+            if (xTaskCreate(segment_writer_task,
+                            "audio_writer",
+                            SEGMENT_WRITER_TASK_STACK_SIZE,
+                            NULL,
+                            SEGMENT_WRITER_TASK_PRIORITY,
+                            &writer_task_handle) != pdPASS)
+            {
+                segment_mutex = NULL;
+                storage_mutex = NULL;
+                writer_stop_semaphore = NULL;
+                upload_queue = NULL;
+                pcm_ring = NULL;
+                writer_task_handle = NULL;
+                ret = ESP_ERR_NO_MEM;
+            }
+        }
 
         if (ret != ESP_OK)
         {
@@ -220,18 +271,23 @@ static esp_err_t ensure_runtime_objects(void)
             {
                 vSemaphoreDelete(new_storage_mutex);
             }
+            if (new_writer_stop_semaphore != NULL)
+            {
+                vSemaphoreDelete(new_writer_stop_semaphore);
+            }
             if (new_upload_queue != NULL)
             {
                 vQueueDelete(new_upload_queue);
+            }
+            if (new_pcm_ring != NULL)
+            {
+                heap_caps_free(new_pcm_ring);
             }
         }
 
         taskENTER_CRITICAL(&runtime_init_spinlock);
         if (ret == ESP_OK)
         {
-            segment_mutex = new_segment_mutex;
-            storage_mutex = new_storage_mutex;
-            upload_queue = new_upload_queue;
             runtime_objects_ready = true;
         }
         runtime_objects_initializing = false;
@@ -805,7 +861,7 @@ static esp_err_t ensure_no_segment_artifacts_locked(void)
     return ret;
 }
 
-static esp_err_t open_active_segment_locked(uint32_t segment_index)
+static esp_err_t open_active_segment(uint32_t segment_index)
 {
     memset(&active_segment, 0, sizeof(active_segment));
     active_segment.segment_index = segment_index;
@@ -820,11 +876,15 @@ static esp_err_t open_active_segment_locked(uint32_t segment_index)
     bool wav_exists = false;
     bool meta_exists = false;
     bool tmp_exists = false;
+    storage_lock();
     if (path_presence(active_segment.path, &wav_exists) != ESP_OK ||
         path_presence(meta_path, &meta_exists) != ESP_OK ||
         path_presence(tmp_path, &tmp_exists) != ESP_OK)
     {
+        storage_unlock();
+        segment_lock();
         recorder_stats.storage_overflow_count++;
+        segment_unlock();
         return ESP_FAIL;
     }
 
@@ -836,15 +896,25 @@ static esp_err_t open_active_segment_locked(uint32_t segment_index)
                  "Refusing to reuse pending audio segment slot path=%s segment_index=%" PRIu32,
                  active_segment.path,
                  segment_index);
+        storage_unlock();
+        segment_lock();
         recorder_stats.storage_overflow_count++;
+        segment_unlock();
         return ESP_ERR_INVALID_STATE;
     }
+    snprintf(active_storage_path, sizeof(active_storage_path), "%s", active_segment.path);
+    storage_unlock();
 
     active_segment.fp = fopen(active_segment.path, "wb");
     if (active_segment.fp == NULL)
     {
         ESP_LOGE(TAG, "Failed to open audio segment: %s", active_segment.path);
+        storage_lock();
+        active_storage_path[0] = '\0';
+        storage_unlock();
+        segment_lock();
         recorder_stats.local_gap_count++;
+        segment_unlock();
         return ESP_FAIL;
     }
 
@@ -854,19 +924,16 @@ static esp_err_t open_active_segment_locked(uint32_t segment_index)
         ESP_LOGE(TAG, "Failed to write placeholder segment WAV header");
         fclose(active_segment.fp);
         active_segment.fp = NULL;
+        segment_lock();
         recorder_stats.local_gap_count++;
+        segment_unlock();
         return ret;
     }
 
-    snprintf(active_storage_path, sizeof(active_storage_path), "%s", active_segment.path);
-
-    if (segment_index == 1)
-    {
-        session_start_time_us = esp_timer_get_time();
-    }
-
+    segment_lock();
     recorder_stats.segments_started++;
     recorder_stats.last_segment_index = segment_index;
+    segment_unlock();
     ESP_LOGI(TAG, "Started audio segment run_id=%s segment_index=%" PRIu32 " path=%s",
              recorder_stats.run_id,
              segment_index,
@@ -943,10 +1010,9 @@ static esp_err_t finalize_active_segment(bool enqueue)
 
     if (ret != ESP_OK)
     {
-        storage_lock();
-        active_storage_path[0] = '\0';
-        storage_unlock();
+        segment_lock();
         recorder_stats.local_gap_count++;
+        segment_unlock();
         ESP_LOGE(TAG,
                  "Failed to finalize segment run_id=%s segment_index=%" PRIu32,
                  recorder_stats.run_id,
@@ -956,34 +1022,41 @@ static esp_err_t finalize_active_segment(bool enqueue)
 
     if (!enqueue || data_bytes == 0)
     {
-        storage_lock();
-        if (data_bytes == 0 && remove_path_if_present(active_segment.path) != ESP_OK)
+        if (remove_path_if_present(active_segment.path) != ESP_OK)
         {
             ret = ESP_FAIL;
+            segment_lock();
+            recorder_stats.local_gap_count++;
+            segment_unlock();
         }
-        active_storage_path[0] = '\0';
+        storage_lock();
+        if (ret == ESP_OK)
+        {
+            active_storage_path[0] = '\0';
+        }
         storage_unlock();
         return ret;
     }
 
     upload_segment_t upload = {0};
     snprintf(upload.path, sizeof(upload.path), "%s", active_segment.path);
-    snprintf(upload.run_id, sizeof(upload.run_id), "%s", recorder_stats.run_id);
     upload.segment_index = active_segment.segment_index;
     upload.segment_start_ms = active_segment.segment_start_ms;
     upload.data_bytes = data_bytes;
     upload.duration_ms = (uint32_t)(((uint64_t)data_bytes * 1000ULL) / BYTES_PER_SECOND);
+    segment_lock();
+    snprintf(upload.run_id, sizeof(upload.run_id), "%s", recorder_stats.run_id);
     upload.local_gap_count = recorder_stats.local_gap_count;
     upload.storage_overflow_count = recorder_stats.storage_overflow_count;
     upload.upload_retry_count = recorder_stats.upload_retry_count;
+    segment_unlock();
 
     ret = write_segment_metadata_once(&upload);
     if (ret != ESP_OK)
     {
-        storage_lock();
-        active_storage_path[0] = '\0';
-        storage_unlock();
+        segment_lock();
         recorder_stats.local_gap_count++;
+        segment_unlock();
         ESP_LOGE(TAG,
                  "Failed to persist segment metadata run_id=%s segment_index=%" PRIu32,
                  upload.run_id,
@@ -991,20 +1064,27 @@ static esp_err_t finalize_active_segment(bool enqueue)
         return ret;
     }
 
+    segment_lock();
     recorder_stats.segments_finalized++;
+    segment_unlock();
     storage_lock();
-    ret = enqueue_finalized_segment(&upload);
     active_storage_path[0] = '\0';
     uint64_t finalized_event_monotonic_ms = recorder_monotonic_ms();
     storage_unlock();
+    segment_lock();
+    ret = enqueue_finalized_segment(&upload);
+    audio_segment_recorder_stats_t stats = recorder_stats;
+    segment_unlock();
     ESP_LOGI(TAG,
              "segment_event=finalized event_monotonic_ms=%" PRIu64 " run_id=%s segment_index=%" PRIu32 " finalized_count=%" PRIu32 " acked_count=%" PRIu32 " pending_count=%" PRIu32 " duration_ms=%" PRIu32 " data_bytes=%" PRIu32,
              finalized_event_monotonic_ms,
              upload.run_id,
              upload.segment_index,
-             recorder_stats.segments_finalized,
-             recorder_stats.segments_uploaded,
-             pending_segment_count_locked(),
+             stats.segments_finalized,
+             stats.segments_uploaded,
+             stats.segments_finalized > stats.segments_uploaded
+                 ? stats.segments_finalized - stats.segments_uploaded
+                 : 0,
              upload.duration_ms,
              upload.data_bytes);
     return ret;
@@ -1019,10 +1099,155 @@ static esp_err_t rotate_active_segment(void)
         return ret;
     }
 
-    storage_lock();
-    ret = open_active_segment_locked(next_index);
-    storage_unlock();
-    return ret;
+    return open_active_segment(next_index);
+}
+
+static void latch_writer_result(esp_err_t result)
+{
+    if (result == ESP_OK)
+    {
+        return;
+    }
+
+    segment_lock();
+    if (writer_result == ESP_OK)
+    {
+        writer_result = result;
+    }
+    accepting = false;
+    segment_unlock();
+}
+
+static void close_unfinished_active_segment(void)
+{
+    if (active_segment.fp != NULL)
+    {
+        (void)fclose(active_segment.fp);
+        active_segment.fp = NULL;
+    }
+}
+
+static esp_err_t write_ring_slot_to_active_segment(const uint8_t *slot)
+{
+    if (slot == NULL || active_segment.fp == NULL)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (!storage_can_accept(PCM_RING_SLOT_BYTES))
+    {
+        segment_lock();
+        recorder_stats.storage_overflow_count++;
+        recorder_stats.local_gap_count++;
+        segment_unlock();
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (fwrite(slot, 1, PCM_RING_SLOT_BYTES, active_segment.fp) != PCM_RING_SLOT_BYTES)
+    {
+        segment_lock();
+        recorder_stats.local_gap_count++;
+        segment_unlock();
+        return ESP_FAIL;
+    }
+    active_segment.data_bytes += PCM_RING_SLOT_BYTES;
+
+    uint32_t target_bytes = (uint32_t)CONFIG_AUDIO_SEGMENT_SECONDS * BYTES_PER_SECOND;
+    return active_segment.data_bytes >= target_bytes ? rotate_active_segment() : ESP_OK;
+}
+
+static void segment_writer_task(void *pvParameters)
+{
+    (void)pvParameters;
+    bool terminal_complete = false;
+
+    while (1)
+    {
+        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        if (terminal_complete)
+        {
+            segment_lock();
+            bool stop_requested = !recorder_active;
+            segment_unlock();
+            if (stop_requested)
+            {
+                (void)ulTaskNotifyTake(pdTRUE, 0);
+                xSemaphoreGive(writer_stop_semaphore);
+                terminal_complete = false;
+            }
+            continue;
+        }
+
+        while (1)
+        {
+            const uint8_t *slot = NULL;
+            bool finalize = false;
+
+            segment_lock();
+            if (ring_count > 0 && active_segment.fp != NULL)
+            {
+                slot = pcm_ring + ((size_t)ring_tail * PCM_RING_SLOT_BYTES);
+            }
+            else if (ring_count == 0 && !accepting && active_segment.fp != NULL)
+            {
+                finalize = true;
+            }
+            segment_unlock();
+
+            if (slot != NULL)
+            {
+                esp_err_t ret = write_ring_slot_to_active_segment(slot);
+                if (ret != ESP_OK)
+                {
+                    latch_writer_result(ret);
+                    if (ret == ESP_ERR_NO_MEM && active_segment.fp != NULL)
+                    {
+                        latch_writer_result(finalize_active_segment(true));
+                    }
+                    close_unfinished_active_segment();
+                    segment_lock();
+                    bool stop_requested = !recorder_active;
+                    segment_unlock();
+                    if (stop_requested)
+                    {
+                        (void)ulTaskNotifyTake(pdTRUE, 0);
+                        xSemaphoreGive(writer_stop_semaphore);
+                    }
+                    else
+                    {
+                        terminal_complete = true;
+                    }
+                    break;
+                }
+
+                segment_lock();
+                ring_tail = (ring_tail + 1) % PCM_RING_SLOT_COUNT;
+                ring_count--;
+                segment_unlock();
+                continue;
+            }
+
+            if (finalize)
+            {
+                esp_err_t ret = finalize_active_segment(true);
+                latch_writer_result(ret);
+                segment_lock();
+                bool stop_requested = !recorder_active;
+                segment_unlock();
+                if (stop_requested)
+                {
+                    (void)ulTaskNotifyTake(pdTRUE, 0);
+                    xSemaphoreGive(writer_stop_semaphore);
+                }
+                else
+                {
+                    terminal_complete = true;
+                }
+            }
+            break;
+        }
+    }
 }
 
 static esp_err_t sha256_file(const char *path, char hex[65], size_t *file_size)
@@ -1649,6 +1874,11 @@ esp_err_t audio_segment_recorder_start_pending_uploads(void)
     return ensure_upload_task();
 }
 
+esp_err_t audio_segment_recorder_init(void)
+{
+    return ensure_runtime_objects();
+}
+
 esp_err_t audio_segment_recorder_start(void)
 {
     esp_err_t ret = ensure_runtime_objects();
@@ -1664,17 +1894,19 @@ esp_err_t audio_segment_recorder_start(void)
     }
 
     segment_lock();
-    if (recorder_active)
-    {
-        ret = ESP_ERR_INVALID_STATE;
-    }
-    else
-    {
-        storage_lock();
-        ret = ensure_no_segment_artifacts_locked();
-        storage_unlock();
-    }
+    bool session_busy = recorder_active ||
+                        accepting ||
+                        ring_count != 0 ||
+                        active_segment.fp != NULL;
     segment_unlock();
+    if (session_busy)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    storage_lock();
+    ret = ensure_no_segment_artifacts_locked();
+    storage_unlock();
     if (ret != ESP_OK)
     {
         return ret;
@@ -1696,25 +1928,61 @@ esp_err_t audio_segment_recorder_start(void)
     }
 
     segment_lock();
-    if (recorder_active)
+    if (recorder_active ||
+        accepting ||
+        ring_count != 0 ||
+        active_segment.fp != NULL)
     {
         ret = ESP_ERR_INVALID_STATE;
     }
     else
     {
-        storage_lock();
-        ret = ensure_no_segment_artifacts_locked();
-        if (ret == ESP_OK)
-        {
-            memset(&recorder_stats, 0, sizeof(recorder_stats));
-            session_start_time_us = -1;
-            make_run_id(recorder_stats.run_id, sizeof(recorder_stats.run_id));
-            ret = open_active_segment_locked(1);
-            recorder_active = ret == ESP_OK;
-        }
-        storage_unlock();
+        memset(&recorder_stats, 0, sizeof(recorder_stats));
+        session_start_time_us = -1;
+        make_run_id(recorder_stats.run_id, sizeof(recorder_stats.run_id));
+        ring_head = 0;
+        ring_tail = 0;
+        writer_result = ESP_OK;
+        accepting = false;
+        recorder_active = true;
     }
     segment_unlock();
+
+    if (ret == ESP_OK)
+    {
+        ret = open_active_segment(1);
+    }
+
+    if (ret == ESP_OK)
+    {
+        while (xSemaphoreTake(writer_stop_semaphore, 0) == pdTRUE)
+        {
+        }
+
+        segment_lock();
+        if (ring_count != 0)
+        {
+            ret = ESP_ERR_INVALID_STATE;
+            recorder_active = false;
+        }
+        else
+        {
+            session_start_time_us = esp_timer_get_time();
+            accepting = true;
+        }
+        segment_unlock();
+    }
+    else
+    {
+        segment_lock();
+        recorder_active = false;
+        accepting = false;
+        if (writer_result == ESP_OK)
+        {
+            writer_result = ret;
+        }
+        segment_unlock();
+    }
 
     ESP_LOGI(TAG,
              "Segmented recording %s run_id=%s segment_seconds=%d",
@@ -1731,58 +1999,66 @@ esp_err_t audio_segment_recorder_write_pcm(const void *data, size_t len)
         return ESP_ERR_INVALID_ARG;
     }
 
-    segment_lock();
-    if (!recorder_active || active_segment.fp == NULL)
-    {
-        segment_unlock();
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    if (len > UINT32_MAX - active_segment.data_bytes)
-    {
-        recorder_stats.local_gap_count++;
-        segment_unlock();
-        return ESP_ERR_INVALID_SIZE;
-    }
-
-    if (!storage_can_accept(len))
-    {
-        recorder_stats.storage_overflow_count++;
-        recorder_stats.local_gap_count++;
-        segment_unlock();
-        ESP_LOGE(TAG, "SPIFFS reserve exhausted while writing active audio segment");
-        return ESP_ERR_NO_MEM;
-    }
-
-    if (fwrite(data, 1, len, active_segment.fp) != len)
-    {
-        recorder_stats.local_gap_count++;
-        segment_unlock();
-        return ESP_FAIL;
-    }
-    active_segment.data_bytes += (uint32_t)len;
-
-    uint32_t target_bytes = (uint32_t)CONFIG_AUDIO_SEGMENT_SECONDS * BYTES_PER_SECOND;
     esp_err_t ret = ESP_OK;
-    if (active_segment.data_bytes >= target_bytes)
-    {
-        ret = rotate_active_segment();
-    }
+    bool notify_writer = false;
 
+    segment_lock();
+    if (writer_result != ESP_OK)
+    {
+        ret = writer_result;
+    }
+    else if (!recorder_active || !accepting)
+    {
+        ret = ESP_ERR_INVALID_STATE;
+    }
+    else if (len != PCM_RING_SLOT_BYTES)
+    {
+        recorder_stats.local_gap_count++;
+        writer_result = ESP_ERR_INVALID_SIZE;
+        accepting = false;
+        ret = writer_result;
+        notify_writer = true;
+    }
+    else if (ring_count == PCM_RING_SLOT_COUNT)
+    {
+        recorder_stats.local_gap_count++;
+        recorder_stats.storage_overflow_count++;
+        writer_result = ESP_ERR_NO_MEM;
+        accepting = false;
+        ret = writer_result;
+        notify_writer = true;
+    }
+    else
+    {
+        memcpy(pcm_ring + ((size_t)ring_head * PCM_RING_SLOT_BYTES),
+               data,
+               PCM_RING_SLOT_BYTES);
+        ring_head = (ring_head + 1) % PCM_RING_SLOT_COUNT;
+        ring_count++;
+        notify_writer = true;
+    }
     segment_unlock();
+
+    if (notify_writer)
+    {
+        xTaskNotifyGive(writer_task_handle);
+    }
     return ret;
 }
 
 esp_err_t audio_segment_recorder_stop(void)
 {
     segment_lock();
-    int64_t stop_time_us = esp_timer_get_time();
     if (!recorder_active)
     {
+        esp_err_t ret = writer_result;
         segment_unlock();
-        return ESP_OK;
+        return ret;
     }
 
+    accepting = false;
+    recorder_active = false;
+    int64_t stop_time_us = esp_timer_get_time();
     if (session_start_time_us >= 0 && stop_time_us >= session_start_time_us)
     {
         recorder_stats.session_duration_ms =
@@ -1790,20 +2066,26 @@ esp_err_t audio_segment_recorder_stop(void)
     }
     uint64_t stop_monotonic_ms =
         stop_time_us >= 0 ? (uint64_t)stop_time_us / 1000ULL : 0;
+    char stop_run_id[sizeof(recorder_stats.run_id)];
+    snprintf(stop_run_id, sizeof(stop_run_id), "%s", recorder_stats.run_id);
+    uint64_t stop_session_duration_ms = recorder_stats.session_duration_ms;
+    segment_unlock();
+
     ESP_LOGI(TAG,
              "session_event=stop_boundary event_monotonic_ms=%" PRIu64 " run_id=%s session_duration_ms=%" PRIu64,
              stop_monotonic_ms,
-             recorder_stats.run_id,
-             recorder_stats.session_duration_ms);
+             stop_run_id,
+             stop_session_duration_ms);
 
-    esp_err_t ret = ESP_OK;
-    if (active_segment.fp != NULL)
+    xTaskNotifyGive(writer_task_handle);
+    if (xSemaphoreTake(writer_stop_semaphore, portMAX_DELAY) != pdTRUE)
     {
-        ret = finalize_active_segment(true);
+        latch_writer_result(ESP_FAIL);
     }
-    recorder_active = false;
-    session_start_time_us = -1;
 
+    segment_lock();
+    esp_err_t ret = writer_result;
+    session_start_time_us = -1;
     audio_segment_recorder_stats_t stats = recorder_stats;
     segment_unlock();
 
@@ -1824,27 +2106,13 @@ esp_err_t audio_segment_recorder_stop(void)
 
 void audio_segment_recorder_abort(void)
 {
-    segment_lock();
-    storage_lock();
-    if (active_segment.fp != NULL)
-    {
-        fclose(active_segment.fp);
-        active_segment.fp = NULL;
-        remove(active_segment.path);
-    }
-    active_storage_path[0] = '\0';
-    storage_unlock();
-    recorder_active = false;
-    session_start_time_us = -1;
-    recorder_stats.session_duration_ms = 0;
-    recorder_stats.local_gap_count++;
-    segment_unlock();
+    (void)audio_segment_recorder_stop();
 }
 
 bool audio_segment_recorder_is_active(void)
 {
     segment_lock();
-    bool active = recorder_active;
+    bool active = recorder_active && accepting && writer_result == ESP_OK;
     segment_unlock();
     return active;
 }
