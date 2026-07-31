@@ -66,14 +66,20 @@ compliant.
    create a competing architecture.
 4. Inspect the working tree and preserve all unrelated user changes. Never
    discard, overwrite, reformat, or include them without explicit direction.
-5. Keep the application capture task above application-controlled display,
+5. Treat host, device, access-point, and router network settings as
+   operator-owned. Never assign or change an IP address, DHCP/static mode,
+   SSID, or other network setting during implementation or evidence work
+   without separate, action-specific user authorization. If the configured
+   receiver endpoint is unreachable, pause and ask the user rather than
+   reconfiguring the network.
+6. Keep the application capture task above application-controlled display,
    network-orchestration, and upload tasks. This ordering does not govern
    ESP-IDF's internal Wi-Fi or system tasks.
-6. Treat every finalized, unacknowledged segment as durable: never silently
+7. Treat every finalized, unacknowledged segment as durable: never silently
    overwrite, discard, or delete it, and never upload an active WAV file.
-7. Update `design.md` when behavior, interfaces, implementation status, or
+8. Update `design.md` when behavior, interfaces, implementation status, or
    known gaps change. Update `spec.md` only after the decision process above.
-8. Report the IDs addressed, or label a step nonbehavioral under item 2. Also
+9. Report the IDs addressed, or label a step nonbehavioral under item 2. Also
    report files changed, checks run, and remaining gaps. Distinguish compiled
    or statically tested behavior from physical-board evidence.
 

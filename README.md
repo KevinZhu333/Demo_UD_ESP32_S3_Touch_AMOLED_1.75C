@@ -23,8 +23,13 @@ Configuration**:
 The current same-LAN receiver URL is:
 
 ```text
-http://192.168.15.195:8000/v1/device/audio-segments
+http://<host>:8000/v1/device/audio-segments
 ```
+
+`<host>` is a documentation placeholder. Configure the actual
+operator-selected receiver host locally in ignored `sdkconfig`. Test work must
+not change host, device, access-point, or router network settings; if the
+configured endpoint is unreachable, pause and ask the operator.
 
 Build the firmware with ESP-IDF:
 

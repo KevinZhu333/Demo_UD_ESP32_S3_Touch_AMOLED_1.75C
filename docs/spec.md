@@ -82,10 +82,14 @@ Everything not needed to prove the Start → continuous record → close/upload 
 The final acceptance receiver is:
 
 ```text
-http://192.168.15.195:8000/v1/device/audio-segments
+http://<host>:8000/v1/device/audio-segments
 ```
 
-This address is a same-LAN demo endpoint, not a public deployment.
+`<host>` is a documentation placeholder for the operator-selected receiver
+host configured locally in ignored `sdkconfig`. Test work must not assign or
+change host, device, access-point, or router network settings; an unreachable
+configured endpoint requires operator direction. This address is a same-LAN
+demo endpoint, not a public deployment.
 
 ## 6. Testable requirements
 

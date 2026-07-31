@@ -75,7 +75,7 @@ its artifacts.
 | Device | One ESP32-S3-Touch-AMOLED-1.75C |
 | Network | Device joins one preconfigured Wi-Fi network in STA/client mode |
 | Transport | Sequential HTTP POST of closed WAV files |
-| Demo endpoint | `http://192.168.15.195:8000/v1/device/audio-segments` on the same LAN |
+| Demo endpoint | `http://<host>:8000/v1/device/audio-segments` on the same LAN; `<host>` is operator-selected local configuration |
 | Receiver | One FastAPI process for one demo device |
 | Persistence | SPIFFS on device; ordinary files on receiver |
 
@@ -601,6 +601,11 @@ in local, Git-ignored `sdkconfig`:
 Upload is enabled only when SSID, password, endpoint, and token are all present.
 The current same-LAN URL is configuration, not a second protocol. Public
 Internet use would require HTTPS and is outside this same-LAN acceptance setup.
+The `<host>` shown in tracked documentation is a placeholder; ignored
+`sdkconfig` must contain the actual operator-selected receiver host. Test work
+does not assign or change host, device, access-point, or router network
+settings. If that configured endpoint is unreachable, testing pauses for
+operator direction.
 
 The receiver requires a nonblank `CLOUD_COLLECTION_TOKEN` matching the device
 token and reads the optional `CLOUD_AUDIO_SEGMENT_DIR` environment variable.

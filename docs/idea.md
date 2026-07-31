@@ -133,7 +133,11 @@ The 65-second run is the quick smoke test:
 7. Play them in order and confirm they contain the continuous session.
 8. Confirm the device reports zero pending uploads.
 
-Final acceptance receiver: `http://192.168.15.195:8000/v1/device/audio-segments` on the same LAN.
+Final acceptance receiver: `http://<host>:8000/v1/device/audio-segments` on the
+same LAN. `<host>` is a documentation placeholder for the operator-selected
+receiver host configured locally in ignored `sdkconfig`; test work does not
+assign or change host, device, access-point, or router network settings. If the
+configured endpoint is unreachable, the test pauses for operator direction.
 
 Final acceptance uses a primary normal-Wi-Fi run for K1-K7 and K9, a separate
 secondary outage run for K8, and any additional targeted evidence required by
