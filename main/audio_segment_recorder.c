@@ -78,6 +78,37 @@ typedef struct {
     uint32_t upload_retry_count;
 } upload_segment_t;
 
+typedef struct {
+    uint32_t segment_index;
+    uint32_t slot_count;
+    uint32_t ring_high_water_slots;
+    uint64_t storage_can_accept_total_us;
+    uint64_t storage_can_accept_max_us;
+    uint64_t fwrite_total_us;
+    uint64_t fwrite_max_us;
+    uint64_t header_us;
+    uint64_t flush_us;
+    uint64_t fsync_us;
+    uint64_t close_us;
+    uint64_t metadata_us;
+    uint64_t next_segment_open_us;
+    bool emitted;
+} writer_segment_timing_t;
+
+typedef struct {
+    bool filesystem_scan_performed;
+    uint64_t filesystem_scan_us;
+    uint64_t reservation_validation_us;
+    uint64_t sha256_us;
+    uint64_t http_open_header_us;
+    uint64_t wav_fread_total_us;
+    uint64_t socket_write_total_us;
+    uint64_t response_ack_read_us;
+    uint64_t ack_cleanup_total_us;
+    uint32_t ack_cleanup_attempts;
+    uint64_t total_attempt_us;
+} uploader_attempt_timing_t;
+
 /* When both are needed, take segment_mutex before storage_mutex. */
 static SemaphoreHandle_t segment_mutex;
 /* Protects namespace operations and path reservations, never network I/O. */
@@ -103,6 +134,7 @@ static bool recorder_active;
 static bool upload_task_started;
 static int64_t session_start_time_us = -1;
 static audio_segment_recorder_stats_t recorder_stats;
+static writer_segment_timing_t active_writer_timing;
 
 static void segment_writer_task(void *pvParameters);
 
@@ -357,6 +389,94 @@ static uint64_t recorder_monotonic_ms(void)
 {
     int64_t time_us = esp_timer_get_time();
     return time_us >= 0 ? (uint64_t)time_us / 1000ULL : 0;
+}
+
+static uint64_t recorder_elapsed_us(int64_t start_us)
+{
+    int64_t end_us = esp_timer_get_time();
+    return start_us >= 0 && end_us >= start_us ? (uint64_t)(end_us - start_us) : 0;
+}
+
+static void timing_accumulate(uint64_t *total_us, uint64_t *max_us, uint64_t elapsed_us)
+{
+    *total_us += elapsed_us;
+    if (elapsed_us > *max_us)
+    {
+        *max_us = elapsed_us;
+    }
+}
+
+static void reset_writer_timing(uint32_t segment_index)
+{
+    memset(&active_writer_timing, 0, sizeof(active_writer_timing));
+    active_writer_timing.segment_index = segment_index;
+}
+
+static void emit_writer_timing(writer_segment_timing_t *timing,
+                               esp_err_t result,
+                               bool next_open_attempted,
+                               esp_err_t next_open_result)
+{
+    if (timing == NULL || timing->emitted || timing->slot_count == 0)
+    {
+        return;
+    }
+    timing->emitted = true;
+
+    char run_id[sizeof(recorder_stats.run_id)];
+    segment_lock();
+    snprintf(run_id, sizeof(run_id), "%s", recorder_stats.run_id);
+    segment_unlock();
+
+    ESP_LOGI(TAG,
+             "diagnostic_event=writer_segment_timing event_monotonic_ms=%" PRIu64 " run_id=%s segment_index=%" PRIu32 " slot_count=%" PRIu32 " ring_high_water_slots=%" PRIu32 " storage_can_accept_total_us=%" PRIu64 " storage_can_accept_max_us=%" PRIu64 " fwrite_total_us=%" PRIu64 " fwrite_max_us=%" PRIu64 " header_us=%" PRIu64 " flush_us=%" PRIu64 " fsync_us=%" PRIu64 " close_us=%" PRIu64 " metadata_us=%" PRIu64 " next_segment_open_us=%" PRIu64 " result=%s next_open_result=%s",
+             recorder_monotonic_ms(),
+             run_id,
+             timing->segment_index,
+             timing->slot_count,
+             timing->ring_high_water_slots,
+             timing->storage_can_accept_total_us,
+             timing->storage_can_accept_max_us,
+             timing->fwrite_total_us,
+             timing->fwrite_max_us,
+             timing->header_us,
+             timing->flush_us,
+             timing->fsync_us,
+             timing->close_us,
+             timing->metadata_us,
+             timing->next_segment_open_us,
+             esp_err_to_name(result),
+             next_open_attempted ? esp_err_to_name(next_open_result) : "not_run");
+}
+
+static void emit_uploader_timing(const upload_segment_t *segment,
+                                 const uploader_attempt_timing_t *timing,
+                                 uint32_t retry_number,
+                                 esp_err_t result)
+{
+    if (segment == NULL || timing == NULL)
+    {
+        return;
+    }
+
+    ESP_LOGI(TAG,
+             "diagnostic_event=uploader_attempt_timing event_monotonic_ms=%" PRIu64 " run_id=%s segment_index=%" PRIu32 " retry_number=%" PRIu32 " filesystem_scan_performed=%s filesystem_scan_us=%" PRIu64 " reservation_validation_us=%" PRIu64 " sha256_us=%" PRIu64 " http_open_header_us=%" PRIu64 " wav_fread_total_us=%" PRIu64 " socket_write_total_us=%" PRIu64 " response_ack_read_us=%" PRIu64 " ack_cleanup_total_us=%" PRIu64 " ack_cleanup_attempts=%" PRIu32 " total_attempt_us=%" PRIu64 " result=%s",
+             recorder_monotonic_ms(),
+             segment->run_id[0] != '\0' ? segment->run_id : "unknown",
+             segment->segment_index,
+             retry_number,
+             timing->filesystem_scan_performed ? "true" : "false",
+             timing->filesystem_scan_us,
+             timing->reservation_validation_us,
+             timing->sha256_us,
+             timing->http_open_header_us,
+             timing->wav_fread_total_us,
+             timing->socket_write_total_us,
+             timing->response_ack_read_us,
+             timing->ack_cleanup_total_us,
+             timing->ack_cleanup_attempts,
+             timing->total_attempt_us,
+             esp_err_to_name(result));
 }
 
 static void segment_wav_path(char *dest, size_t dest_len, uint32_t segment_index)
@@ -863,6 +983,7 @@ static esp_err_t ensure_no_segment_artifacts_locked(void)
 
 static esp_err_t open_active_segment(uint32_t segment_index)
 {
+    reset_writer_timing(segment_index);
     memset(&active_segment, 0, sizeof(active_segment));
     active_segment.segment_index = segment_index;
     active_segment.segment_start_ms = segment_start_ms_for_index(segment_index);
@@ -985,6 +1106,7 @@ static esp_err_t finalize_active_segment(bool enqueue)
 
     uint32_t data_bytes = active_segment.data_bytes;
     esp_err_t ret = ESP_OK;
+    int64_t timing_start_us = esp_timer_get_time();
     if (fseek(active_segment.fp, 0, SEEK_SET) != 0)
     {
         ret = ESP_FAIL;
@@ -993,19 +1115,32 @@ static esp_err_t finalize_active_segment(bool enqueue)
     {
         ret = write_wav_header(active_segment.fp, data_bytes);
     }
+    active_writer_timing.header_us = recorder_elapsed_us(timing_start_us);
 
-    if (ret == ESP_OK && fflush(active_segment.fp) != 0)
+    if (ret == ESP_OK)
     {
-        ret = ESP_FAIL;
+        timing_start_us = esp_timer_get_time();
+        if (fflush(active_segment.fp) != 0)
+        {
+            ret = ESP_FAIL;
+        }
+        active_writer_timing.flush_us = recorder_elapsed_us(timing_start_us);
     }
-    if (ret == ESP_OK && fsync(fileno(active_segment.fp)) != 0)
+    if (ret == ESP_OK)
     {
-        ret = ESP_FAIL;
+        timing_start_us = esp_timer_get_time();
+        if (fsync(fileno(active_segment.fp)) != 0)
+        {
+            ret = ESP_FAIL;
+        }
+        active_writer_timing.fsync_us = recorder_elapsed_us(timing_start_us);
     }
+    timing_start_us = esp_timer_get_time();
     if (fclose(active_segment.fp) != 0)
     {
         ret = ESP_FAIL;
     }
+    active_writer_timing.close_us = recorder_elapsed_us(timing_start_us);
     active_segment.fp = NULL;
 
     if (ret != ESP_OK)
@@ -1051,7 +1186,9 @@ static esp_err_t finalize_active_segment(bool enqueue)
     upload.upload_retry_count = recorder_stats.upload_retry_count;
     segment_unlock();
 
+    timing_start_us = esp_timer_get_time();
     ret = write_segment_metadata_once(&upload);
+    active_writer_timing.metadata_us = recorder_elapsed_us(timing_start_us);
     if (ret != ESP_OK)
     {
         segment_lock();
@@ -1090,8 +1227,13 @@ static esp_err_t finalize_active_segment(bool enqueue)
     return ret;
 }
 
-static esp_err_t rotate_active_segment(void)
+static esp_err_t rotate_active_segment(writer_segment_timing_t *completed_timing)
 {
+    if (completed_timing == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
     uint32_t next_index = active_segment.segment_index + 1;
     esp_err_t ret = finalize_active_segment(true);
     if (ret != ESP_OK)
@@ -1099,7 +1241,11 @@ static esp_err_t rotate_active_segment(void)
         return ret;
     }
 
-    return open_active_segment(next_index);
+    *completed_timing = active_writer_timing;
+    int64_t open_start_us = esp_timer_get_time();
+    esp_err_t open_ret = open_active_segment(next_index);
+    completed_timing->next_segment_open_us = recorder_elapsed_us(open_start_us);
+    return open_ret;
 }
 
 static void latch_writer_result(esp_err_t result)
@@ -1122,19 +1268,33 @@ static void close_unfinished_active_segment(void)
 {
     if (active_segment.fp != NULL)
     {
+        int64_t close_start_us = esp_timer_get_time();
         (void)fclose(active_segment.fp);
+        active_writer_timing.close_us += recorder_elapsed_us(close_start_us);
         active_segment.fp = NULL;
     }
 }
 
-static esp_err_t write_ring_slot_to_active_segment(const uint8_t *slot)
+static esp_err_t write_ring_slot_to_active_segment(
+    const uint8_t *slot,
+    writer_segment_timing_t *completed_timing)
 {
-    if (slot == NULL || active_segment.fp == NULL)
+    if (slot == NULL || completed_timing == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (active_segment.fp == NULL)
     {
         return ESP_ERR_INVALID_STATE;
     }
 
-    if (!storage_can_accept(PCM_RING_SLOT_BYTES))
+    active_writer_timing.slot_count++;
+    int64_t timing_start_us = esp_timer_get_time();
+    bool can_accept = storage_can_accept(PCM_RING_SLOT_BYTES);
+    timing_accumulate(&active_writer_timing.storage_can_accept_total_us,
+                      &active_writer_timing.storage_can_accept_max_us,
+                      recorder_elapsed_us(timing_start_us));
+    if (!can_accept)
     {
         segment_lock();
         recorder_stats.storage_overflow_count++;
@@ -1143,7 +1303,12 @@ static esp_err_t write_ring_slot_to_active_segment(const uint8_t *slot)
         return ESP_ERR_NO_MEM;
     }
 
-    if (fwrite(slot, 1, PCM_RING_SLOT_BYTES, active_segment.fp) != PCM_RING_SLOT_BYTES)
+    timing_start_us = esp_timer_get_time();
+    size_t written = fwrite(slot, 1, PCM_RING_SLOT_BYTES, active_segment.fp);
+    timing_accumulate(&active_writer_timing.fwrite_total_us,
+                      &active_writer_timing.fwrite_max_us,
+                      recorder_elapsed_us(timing_start_us));
+    if (written != PCM_RING_SLOT_BYTES)
     {
         segment_lock();
         recorder_stats.local_gap_count++;
@@ -1153,7 +1318,9 @@ static esp_err_t write_ring_slot_to_active_segment(const uint8_t *slot)
     active_segment.data_bytes += PCM_RING_SLOT_BYTES;
 
     uint32_t target_bytes = (uint32_t)CONFIG_AUDIO_SEGMENT_SECONDS * BYTES_PER_SECOND;
-    return active_segment.data_bytes >= target_bytes ? rotate_active_segment() : ESP_OK;
+    return active_segment.data_bytes >= target_bytes
+               ? rotate_active_segment(completed_timing)
+               : ESP_OK;
 }
 
 static void segment_writer_task(void *pvParameters)
@@ -1197,7 +1364,33 @@ static void segment_writer_task(void *pvParameters)
 
             if (slot != NULL)
             {
-                esp_err_t ret = write_ring_slot_to_active_segment(slot);
+                writer_segment_timing_t completed_timing = {0};
+                esp_err_t ret =
+                    write_ring_slot_to_active_segment(slot, &completed_timing);
+                writer_segment_timing_t *sampled_timing =
+                    completed_timing.segment_index != 0
+                        ? &completed_timing
+                        : &active_writer_timing;
+
+                segment_lock();
+                if (ring_count > sampled_timing->ring_high_water_slots)
+                {
+                    sampled_timing->ring_high_water_slots = ring_count;
+                }
+                if (ret == ESP_OK)
+                {
+                    ring_tail = (ring_tail + 1) % PCM_RING_SLOT_COUNT;
+                    ring_count--;
+                }
+                segment_unlock();
+
+                if (completed_timing.segment_index != 0)
+                {
+                    emit_writer_timing(&completed_timing,
+                                       ESP_OK,
+                                       true,
+                                       ret);
+                }
                 if (ret != ESP_OK)
                 {
                     latch_writer_result(ret);
@@ -1206,6 +1399,7 @@ static void segment_writer_task(void *pvParameters)
                         latch_writer_result(finalize_active_segment(true));
                     }
                     close_unfinished_active_segment();
+                    emit_writer_timing(&active_writer_timing, ret, false, ESP_OK);
                     segment_lock();
                     bool stop_requested = !recorder_active;
                     segment_unlock();
@@ -1221,16 +1415,13 @@ static void segment_writer_task(void *pvParameters)
                     break;
                 }
 
-                segment_lock();
-                ring_tail = (ring_tail + 1) % PCM_RING_SLOT_COUNT;
-                ring_count--;
-                segment_unlock();
                 continue;
             }
 
             if (finalize)
             {
                 esp_err_t ret = finalize_active_segment(true);
+                emit_writer_timing(&active_writer_timing, ret, false, ESP_OK);
                 latch_writer_result(ret);
                 segment_lock();
                 bool stop_requested = !recorder_active;
@@ -1385,8 +1576,13 @@ static bool ack_matches_upload(const char *body, const upload_segment_t *segment
     return matches;
 }
 
-static esp_err_t upload_segment_file(upload_segment_t *segment)
+static esp_err_t upload_segment_file(upload_segment_t *segment,
+                                     uploader_attempt_timing_t *timing)
 {
+    if (segment == NULL || timing == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
     if (!audio_segment_recorder_upload_enabled())
     {
         return ESP_ERR_INVALID_STATE;
@@ -1401,7 +1597,9 @@ static esp_err_t upload_segment_file(upload_segment_t *segment)
 
     char sha256_hex[65] = {0};
     size_t file_size = 0;
+    int64_t timing_start_us = esp_timer_get_time();
     ret = sha256_file(segment->path, sha256_hex, &file_size);
+    timing->sha256_us = recorder_elapsed_us(timing_start_us);
     if (ret != ESP_OK)
     {
         return ret;
@@ -1418,9 +1616,11 @@ static esp_err_t upload_segment_file(upload_segment_t *segment)
         .method = HTTP_METHOD_POST,
         .timeout_ms = SEGMENT_UPLOAD_HTTP_TIMEOUT_MS,
     };
+    timing_start_us = esp_timer_get_time();
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (client == NULL)
     {
+        timing->http_open_header_us = recorder_elapsed_us(timing_start_us);
         fclose(fp);
         return ESP_ERR_NO_MEM;
     }
@@ -1440,19 +1640,24 @@ static esp_err_t upload_segment_file(upload_segment_t *segment)
     set_header_u32(client, "X-Upload-Retry-Count", segment->upload_retry_count);
 
     ret = esp_http_client_open(client, (int)file_size);
+    timing->http_open_header_us = recorder_elapsed_us(timing_start_us);
     if (ret == ESP_OK)
     {
         uint8_t buffer[SEGMENT_UPLOAD_CHUNK_BYTES];
         size_t total_written = 0;
         while (total_written < file_size)
         {
+            timing_start_us = esp_timer_get_time();
             size_t read_len = fread(buffer, 1, sizeof(buffer), fp);
+            timing->wav_fread_total_us += recorder_elapsed_us(timing_start_us);
             if (read_len == 0)
             {
                 ret = ESP_FAIL;
                 break;
             }
+            timing_start_us = esp_timer_get_time();
             int written = esp_http_client_write(client, (const char *)buffer, read_len);
+            timing->socket_write_total_us += recorder_elapsed_us(timing_start_us);
             if (written < 0 || (size_t)written != read_len)
             {
                 ret = ESP_FAIL;
@@ -1463,6 +1668,7 @@ static esp_err_t upload_segment_file(upload_segment_t *segment)
 
         if (ret == ESP_OK)
         {
+            timing_start_us = esp_timer_get_time();
             int content_length = esp_http_client_fetch_headers(client);
             (void)content_length;
             int status = esp_http_client_get_status_code(client);
@@ -1500,6 +1706,7 @@ static esp_err_t upload_segment_file(upload_segment_t *segment)
                     }
                 }
             }
+            timing->response_ack_read_us = recorder_elapsed_us(timing_start_us);
         }
     }
 
@@ -1692,18 +1899,32 @@ static esp_err_t find_next_pending_segment(upload_segment_t *segment)
     return ESP_OK;
 }
 
-static void upload_segment_until_acked(upload_segment_t *segment)
+static void upload_segment_until_acked(upload_segment_t *segment,
+                                       uint64_t initial_filesystem_scan_us)
 {
     if (segment == NULL)
     {
         return;
     }
 
+    bool filesystem_scan_performed = true;
+    uint64_t filesystem_scan_us = initial_filesystem_scan_us;
+    uint32_t retry_number = 0;
     while (1)
     {
+        uploader_attempt_timing_t timing = {
+            .filesystem_scan_performed = filesystem_scan_performed,
+            .filesystem_scan_us = filesystem_scan_us,
+        };
+        int64_t attempt_start_us = esp_timer_get_time();
+        int64_t stage_start_us = esp_timer_get_time();
         esp_err_t reserve_ret = reserve_segment_for_upload(segment);
+        timing.reservation_validation_us = recorder_elapsed_us(stage_start_us);
         if (reserve_ret != ESP_OK)
         {
+            timing.total_attempt_us =
+                timing.filesystem_scan_us + recorder_elapsed_us(attempt_start_us);
+            emit_uploader_timing(segment, &timing, retry_number, reserve_ret);
             ESP_LOGW(TAG,
                      "Pending segment is no longer upload-eligible run_id=%s segment_index=%" PRIu32 " error=%s",
                      segment->run_id,
@@ -1712,7 +1933,7 @@ static void upload_segment_until_acked(upload_segment_t *segment)
             break;
         }
 
-        esp_err_t ret = upload_segment_file(segment);
+        esp_err_t ret = upload_segment_file(segment, &timing);
         if (ret == ESP_OK)
         {
             bool same_run = false;
@@ -1749,18 +1970,32 @@ static void upload_segment_until_acked(upload_segment_t *segment)
                          segment->run_id,
                          segment->segment_index);
             }
-            while (cleanup_acked_segment(segment) != ESP_OK)
+            while (1)
             {
+                stage_start_us = esp_timer_get_time();
+                esp_err_t cleanup_ret = cleanup_acked_segment(segment);
+                timing.ack_cleanup_total_us += recorder_elapsed_us(stage_start_us);
+                timing.ack_cleanup_attempts++;
+                if (cleanup_ret == ESP_OK)
+                {
+                    break;
+                }
                 ESP_LOGW(TAG,
                          "ACKed segment cleanup will retry without another POST run_id=%s segment_index=%" PRIu32,
                          segment->run_id,
                          segment->segment_index);
                 vTaskDelay(pdMS_TO_TICKS(SEGMENT_UPLOAD_RETRY_DELAY_MS));
             }
+            timing.total_attempt_us =
+                timing.filesystem_scan_us + recorder_elapsed_us(attempt_start_us);
+            emit_uploader_timing(segment, &timing, retry_number, ESP_OK);
             break;
         }
 
         release_upload_reservation(segment);
+        timing.total_attempt_us =
+            timing.filesystem_scan_us + recorder_elapsed_us(attempt_start_us);
+        emit_uploader_timing(segment, &timing, retry_number, ret);
 
         segment_lock();
         recorder_stats.upload_retry_count++;
@@ -1781,6 +2016,9 @@ static void upload_segment_until_acked(upload_segment_t *segment)
                  segment->run_id,
                  segment->segment_index,
                  esp_err_to_name(ret));
+        filesystem_scan_performed = false;
+        filesystem_scan_us = 0;
+        retry_number++;
         vTaskDelay(pdMS_TO_TICKS(SEGMENT_UPLOAD_RETRY_DELAY_MS));
     }
 }
@@ -1796,12 +2034,15 @@ static void upload_task(void *pvParameters)
         (void)xQueueReceive(upload_queue, &queue_hint, pdMS_TO_TICKS(1000));
 
         upload_segment_t segment = {0};
-        if (find_next_pending_segment(&segment) != ESP_OK)
+        int64_t scan_start_us = esp_timer_get_time();
+        esp_err_t scan_ret = find_next_pending_segment(&segment);
+        uint64_t scan_us = recorder_elapsed_us(scan_start_us);
+        if (scan_ret != ESP_OK)
         {
             continue;
         }
 
-        upload_segment_until_acked(&segment);
+        upload_segment_until_acked(&segment, scan_us);
     }
 }
 

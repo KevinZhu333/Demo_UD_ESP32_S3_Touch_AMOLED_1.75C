@@ -1,7 +1,7 @@
 # ESP32 Device-to-Cloud Audio Demo Design
 
 > **Status:** v1 · Partially implemented
-> **Date:** 2026-07-30
+> **Date:** 2026-07-31
 > **Role:** This document describes how the agreed demo contract in
 > [spec.md](spec.md) is or will be implemented. It does not redefine that
 > contract. Proposed changes are agreed first in [idea.md](idea.md), promoted
@@ -267,6 +267,22 @@ a Complete transition. `session_duration_ms` measures from immediately after
 the first WAV opens successfully through the instant Stop acquires the
 recorder/session lock, before final-partial finalization.
 
+The writer also emits one bounded aggregate diagnostic record after each
+nonempty segment is finalized, or after a writer failure ends that segment:
+
+```text
+diagnostic_event=writer_segment_timing event_monotonic_ms=<n> run_id=<id> segment_index=<n> slot_count=<n> ring_high_water_slots=<n> storage_can_accept_total_us=<n> storage_can_accept_max_us=<n> fwrite_total_us=<n> fwrite_max_us=<n> header_us=<n> flush_us=<n> fsync_us=<n> close_us=<n> metadata_us=<n> next_segment_open_us=<n> result=<esp_err> next_open_result=<esp_err|not_run>
+```
+
+After each slot's I/O, the writer samples the ring high-water value while it
+owns the recorder/session lock and immediately before a successful tail/count
+decrement; the same post-I/O sample occurs before terminal error handling when
+the slot is not released. No counter or logging was added to the capture path.
+The capacity-query and append metrics are only cumulative and maximum monotonic
+durations for the segment, not per-slot records. The remaining fields time the
+segment's existing finalization stages and, for a full rotation, the existing
+next-file open.
+
 The lifecycle is **implemented in source**, including the exact Stop boundary,
 FIFO PSRAM publication/drain topology, final-partial closure, and evidence
 records, but boundary continuity, audio quality, end-to-end duration agreement,
@@ -321,14 +337,66 @@ Invalid or ambiguous combinations are retained and reported rather than
 deleted. The scan continues to select that lowest problematic index, blocking
 higher indexes as well as a new Start until the problem is resolved.
 
+Each selected uploader attempt now emits one bounded aggregate diagnostic
+record:
+
+```text
+diagnostic_event=uploader_attempt_timing event_monotonic_ms=<n> run_id=<id> segment_index=<n> retry_number=<n> filesystem_scan_performed=<true|false> filesystem_scan_us=<n> reservation_validation_us=<n> sha256_us=<n> http_open_header_us=<n> wav_fread_total_us=<n> socket_write_total_us=<n> response_ack_read_us=<n> ack_cleanup_total_us=<n> ack_cleanup_attempts=<n> total_attempt_us=<n> result=<esp_err>
+```
+
+The first attempt selected after a filesystem scan reports that scan; a retry
+reports `filesystem_scan_performed=false` and zero scan time because the
+existing worker retries its reserved identity without rescanning.
+`retry_number` is zero for the first attempt at that selected segment and
+increments after each failed uploader attempt. WAV reads and socket writes are
+cumulative monotonic durations only, with no per-chunk records. The HTTP field
+covers client open and header setup, the response field covers response headers
+and matching-ACK validation, and acknowledgment cleanup includes all cleanup
+calls made without another POST. Total attempt time also captures time in
+unchanged stages such as the Wi-Fi wait and resource cleanup. These records do
+not change task priorities, Wi-Fi policy, HTTP buffers, chunks, timeouts or
+connection behavior, segment/PCM settings, uploader count/order, retry
+behavior, durability, acknowledgment cleanup, or storage-capacity semantics.
+
+### E8 strong-RF diagnostic baseline
+
+The 2026-07-31 controlled run `esp32s3-dev-112042554` used the reviewed
+pre-instrumentation firmware unchanged and observed `-65 dBm` RSSI. It began
+with an empty SPIFFS segment namespace and produced ten full segments plus one
+final partial. All ten full segments exceeded the E8 latency threshold:
+finalize-to-matching-ACK latency ranged from `91.547 s` to `188.144 s`, with a
+`144.717 s` mean.
+Consecutive full-segment finalizations ranged from `23.604 s` to `26.557 s`,
+with a `24.525 s` mean, rather than remaining near `10.048 s`. Pending count
+reached 9, segment 8 required one HTTP retry, and all 11 segments eventually
+received matching ACK and cleanup events with zero reported local gaps or
+storage overflows. No Wi-Fi disconnect event appeared.
+
+The receiver process remained alive and listening, but one concurrent LAN
+probe failed immediately during the segment-8 timeout; later loopback and LAN
+probes returned HTTP 200 in under `0.003 s`. Continuous receiver reachability
+is therefore not independently proven for every instant, so this trial does
+not isolate the cause to firmware, Wi-Fi, or receiver behavior. The observed
+run exceeded the latency threshold and did not maintain regular writer
+finalization, but the missing continuous-reachability precondition prevents it
+from conclusively adjudicating E8. E8 remains **Partial / Unverified**.
+
 The closed-file and retry paths are **implemented in source**. The finalized
-and ACK lifecycle records provide the timestamp source for E8, but physical
-proof that no active WAV is posted, every full-segment finalize-to-ACK interval
-is below 10 seconds on deterministic normal Wi-Fi, live ordering and throughput
-during disconnect recovery, reboot recovery, and absence of capture gaps remain
-**unverified**. The lowest-index selection rule itself is implemented in source.
-F1, F3, and F5 remain partial for the independent filesystem risks in Section
-8.
+and ACK lifecycle records provide the timestamp source for E8, and the bounded
+writer/uploader records provide diagnostic stage timings. A short physical
+timing rerun is still required to identify the slow stages and determine
+whether any narrowly scoped fix is justified. Physical proof that no active WAV
+is posted, every full-segment finalize-to-ACK interval is below 10 seconds on
+deterministic normal Wi-Fi, live ordering and throughput during disconnect
+recovery, reboot recovery, and absence of capture gaps remains **unverified**.
+The lowest-index selection rule itself is implemented in source. F1, F3, and
+F5 remain partial for the independent filesystem risks in Section 8.
+
+This diagnostic step traces primarily to E8. Its writer aggregate can support
+B5 capture/writer contention evidence; its ordered attempt stages can support
+E5; and its monotonic attempt, ACK, and cleanup timings can support the
+physical-board evidence required by J4, K6, and K7. The telemetry alone does
+not satisfy any of those requirements.
 
 ## 6. HTTP request and acknowledgment contract
 
@@ -652,7 +720,7 @@ reservations at run start. Use these reproducible procedures:
 | Check | Procedure and pass condition |
 | --- | --- |
 | B5 | Inspect the live task list and startup log: capture is priority 7, the PSRAM writer is priority 5, capture remains strictly above every application-controlled display, command, network-orchestration, and upload task, and I2S plus the exact 4 MiB PSRAM ring, recorder synchronization, writer, and capture task initialize before uploader/network startup. During concurrent display, rotation, and upload load, observe no I2S read, ring allocation/publication, writer, recorder, or capture-task failure. The terminal same-run metadata/summary must report `local_gap_count == 0` and `storage_overflow_count == 0`; repeat the K4 and K5 checks under that load. |
-| E8 | For each nominal full segment in the normal-Wi-Fi run, pair the same-run/index `segment_event=finalized` and `segment_event=acked` records. Subtract their `event_monotonic_ms` values; every finalize-to-matching-ACK interval is less than 10 seconds. |
+| E8 | For each nominal full segment in the normal-Wi-Fi run, pair the same-run/index `segment_event=finalized` and `segment_event=acked` records. Subtract their `event_monotonic_ms` values; every finalize-to-matching-ACK interval is less than 10 seconds. In the short diagnostic rerun, also preserve the matching writer-segment and uploader-attempt aggregate records to identify which existing stages consumed the interval; those records diagnose but do not replace the pass condition. |
 | G5 / E9 | While Wi-Fi remains connected and capture continues, force one retryable HTTP or mismatched-ACK failure for a known segment. Its WAV and canonical sidecar remain, its pending count stays nonzero, and `Upload error` appears without leaving the current lifecycle state. The indicator remains through retries and clears only when that same segment receives its matching ACK. The current UI is expected to fail until the deferred UI phase. |
 | F7 | Before K8, use the boot `esp_spiffs_info` record to verify usable free space is at least 5,210,464 bytes and inspect that no segment artifacts or reservations pre-exist. Raw partition size is not a pass condition; K8 is the deciding live capacity test. |
 | K1 | In the primary run, the same-run `session_event=stop_boundary` reports `session_duration_ms >= 120000`, with no intervening session stop or restart. |
@@ -708,6 +776,7 @@ evidence and every K1-K9 condition needs physical-board evidence.
 | Capture priority / B5 | **Implemented / Unverified** | Priority-7 capture performs only fixed-slot PSRAM admission, above priority-6 display and the priority-5 writer; zero I2S/publication/write/allocation failures and zero terminal gap/overflow counters under live concurrent load are not proven. |
 | Storage/ring failure / F6 | **Implemented / Unverified** | Ring full and asynchronous writer failures latch the first result, close admission, coordinate drain/finalization where valid, preserve finalized audio, avoid unfinished enqueue, and surface `Storage error`; board fault behavior is unverified. |
 | Sequential upload and closed-file isolation | **Implemented / Unverified** | One worker treats the eight-entry queue only as a wake hint and authoritatively scans the filesystem's lowest pending index through strict validation, reservations, ACK matching, and cleanup; live ordering and active-file exclusion need physical proof. |
+| E8 aggregate timing diagnostics | **Implemented / Unverified** | One bounded monotonic writer record per nonempty segment and one uploader record per selected attempt expose aggregate stage times without capture-path or per-slot/per-chunk logging. The strong-RF baseline exceeded the E8 latency threshold before instrumentation without proving continuous receiver reachability; a short physical timing rerun is pending, and no fix is claimed. |
 | Finalized retention / F1 | **Partial / Unverified** | Closed-only source retention and cleanup gating exist; filesystem/power-loss behavior and physical pre-ACK retention evidence remain incomplete. |
 | ACK-driven deletion / F2 | **Implemented** | Matching ACK invokes WAV-first sidecar cleanup; deletion retries without reposting and releases the reservation only after success. |
 | Retry metadata and interrupted commit recovery | **Implemented / Unverified** | Canonical metadata is write-once, retries update RAM/headers, and a valid temporary sidecar can be promoted; failure/reboot behavior needs physical proof. |
@@ -753,7 +822,7 @@ requirements.
 | A4 | Sections 1, 2, 11 | Board support implemented; physical proof unverified |
 | B1, B3, B4 | Sections 4, 11 | Unverified listening/format decisions |
 | B2 | Sections 1, 4, 6 | Implemented 16 kHz, PCM16, two-channel path |
-| B5 | Sections 4, 9, 11, 12 | Implemented/unverified; priority-7 fixed-slot capture, priority-5 writer, and pre-network resource order are inspectable, but the zero-failure/zero-terminal-counter live-load procedure has not passed |
+| B5 | Sections 4, 5, 9, 11, 12 | Implemented/unverified; priority-7 fixed-slot capture, priority-5 writer, pre-network resource order, and writer-side aggregate contention timing are inspectable, but the zero-failure/zero-terminal-counter live-load procedure has not passed |
 | B6, B7 | Sections 4, 9, 11 | PSRAM decoupling and FIFO rotation are implemented; audible continuity and exact boundary behavior remain unverified on hardware |
 | B8 | Sections 1, 13 | Implemented by absence of DSP |
 | C1, C5 | Sections 1, 4, 13 | Implemented uncompressed first proof |
@@ -764,10 +833,10 @@ requirements.
 | D6 | Sections 4, 6, 8 | Stop closes admission, waits for the FIFO writer, and finalizes the nonempty partial or removes the placeholder; physical behavior unverified |
 | E1, E2 | Sections 5, 10 | Implemented STA auto-connect configuration |
 | E3 | Sections 3, 12 | Partial; Start gating is missing |
-| E4, E5, E7 | Sections 4, 5, 8, 9 | Capture/writer decoupling plus authoritative lowest-index filesystem selection and closed-only validation are implemented; live concurrent ordering proof is unverified |
+| E4, E5, E7 | Sections 4, 5, 8, 9 | Capture/writer decoupling plus authoritative lowest-index filesystem selection, closed-only validation, and ordered aggregate attempt timings are implemented; live concurrent ordering proof is unverified |
 | E9 | Sections 3, 4, 5, 8, 11 | File retention/retry is implemented; the required persistent orthogonal `Upload error` UI and physical failure procedure remain partial/unverified |
 | E6 | Sections 2, 6 | Implemented HTTP POST only |
-| E8 | Sections 5, 11 | Timestamp procedure defined; deterministic normal-Wi-Fi finalize-to-ACK limit unverified physically |
+| E8 | Sections 5, 11, 12 | Partial/unverified; the strong-RF baseline exceeded every observed full-segment latency threshold and writer interval was irregular, but continuous receiver reachability was not independently proven, so the trial does not conclusively adjudicate E8; aggregate diagnostics are implemented and a short physical timing rerun is pending |
 | E10 | Sections 2, 10 | Same-LAN HTTP implemented; public use requires HTTPS |
 | F1 | Sections 4, 6, 8, 12 | Partial/unverified; source retention exists, but filesystem/power-loss behavior and physical pre-ACK retention/cleanup-gate evidence remain incomplete |
 | F2 | Sections 6, 8, 12 | Implemented WAV-first acknowledgment-driven cleanup without reposting |
@@ -791,8 +860,8 @@ requirements.
 | I5, I6 | Sections 3, 4, 8 | Exact Stop/publication boundary, coordinated drain, discard behavior, and awake Recording indicator are implemented; physical behavior unverified |
 | I7, I8 | Sections 7, 10 | Implemented raw-audio/manual-retention demo boundary |
 | J1, J2, J3, J5 | Sections 1, 9, 13 | Fixed scope constraints; the exact PSRAM ring is the targeted core-loop correction, with no broader battery, Bluetooth, memory, or power optimization |
-| J4 | Section 11 | Unverified; physical board is mandatory |
+| J4 | Sections 5, 11 | Unverified; bounded diagnostic timing is implemented, but the physical board and a short timing rerun are mandatory |
 | K1, K2, K3, K4 | Section 11 | Objective duration, terminal-set, summed-duration, and every-boundary listening procedures are defined; primary-run evidence is unverified |
-| K5, K6, K7 | Sections 5, 8, 11 | Objective live-upload and lifecycle-event count/timing procedures are defined; physical evidence is unverified |
+| K5, K6, K7 | Sections 5, 8, 11 | Objective live-upload and lifecycle-event count/timing procedures plus aggregate attempt/cleanup diagnostics are defined; physical evidence is unverified |
 | K8 | Sections 5, 8, 11, 12 | Separate 60-second outage/catch-up procedure plus usable-space precondition are defined; physical evidence is unverified |
 | K9 | Sections 3, 11, 12 | Wake path exists and a 200 ms count/state verification procedure is defined; physical evidence is unverified |
