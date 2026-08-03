@@ -43,9 +43,10 @@ _Static_assert(SEGMENT_LONGEST_FILENAME_LEN <= CONFIG_FATFS_MAX_LFN,
 #define SEGMENT_UPLOAD_RETRY_DELAY_MS 5000
 #define SEGMENT_UPLOAD_WIFI_WAIT_MS 15000
 #define SEGMENT_UPLOAD_HTTP_TIMEOUT_MS 30000
-#define SEGMENT_UPLOAD_CHUNK_BYTES 2048
+#define SEGMENT_UPLOAD_IO_BUFFER_BYTES (16 * 1024)
 #define SEGMENT_ACK_MAX_BYTES 2048
-_Static_assert(SEGMENT_ACK_MAX_BYTES <= SEGMENT_UPLOAD_CHUNK_BYTES,
+#define SEGMENT_STORAGE_START_PROBE_BYTES 2048
+_Static_assert(SEGMENT_ACK_MAX_BYTES <= SEGMENT_UPLOAD_IO_BUFFER_BYTES,
                "Segment ACK must fit the uploader scratch buffer");
 #define PCM_RING_SLOT_BYTES 4096
 #define PCM_RING_SLOT_COUNT 1024
@@ -1680,9 +1681,12 @@ static bool ack_matches_upload(const char *body, const upload_segment_t *segment
 }
 
 static esp_err_t upload_segment_file(upload_segment_t *segment,
-                                     uploader_attempt_timing_t *timing)
+                                     uploader_attempt_timing_t *timing,
+                                     uint8_t *scratch,
+                                     size_t scratch_len)
 {
-    if (segment == NULL || timing == NULL)
+    if (segment == NULL || timing == NULL || scratch == NULL ||
+        scratch_len < SEGMENT_ACK_MAX_BYTES)
     {
         return ESP_ERR_INVALID_ARG;
     }
@@ -1691,8 +1695,6 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
         return ESP_ERR_INVALID_STATE;
     }
     refresh_segment_counters(segment);
-
-    uint8_t scratch[SEGMENT_UPLOAD_CHUNK_BYTES];
 
     esp_err_t ret = wifi_manager_wait_connected(pdMS_TO_TICKS(SEGMENT_UPLOAD_WIFI_WAIT_MS));
     if (ret != ESP_OK)
@@ -1705,7 +1707,7 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
     int64_t timing_start_us = esp_timer_get_time();
     ret = sha256_file(segment->path,
                       scratch,
-                      sizeof(scratch),
+                      scratch_len,
                       sha256_hex,
                       &file_size);
     timing->sha256_us = recorder_elapsed_us(timing_start_us);
@@ -1758,7 +1760,7 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
         while (total_written < file_size)
         {
             timing_start_us = esp_timer_get_time();
-            size_t read_len = fread(scratch, 1, sizeof(scratch), fp);
+            size_t read_len = fread(scratch, 1, scratch_len, fp);
             timing->wav_fread_total_us += recorder_elapsed_us(timing_start_us);
             if (read_len == 0)
             {
@@ -1794,7 +1796,6 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
             }
             else
             {
-                memset(scratch, 0, sizeof(scratch));
                 int response_len = esp_http_client_read_response(client,
                                                                  (char *)scratch,
                                                                  SEGMENT_ACK_MAX_BYTES - 1);
@@ -2014,9 +2015,11 @@ static esp_err_t find_next_pending_segment(upload_segment_t *segment)
 }
 
 static void upload_segment_until_acked(upload_segment_t *segment,
-                                       uint64_t initial_filesystem_scan_us)
+                                       uint64_t initial_filesystem_scan_us,
+                                       uint8_t *scratch,
+                                       size_t scratch_len)
 {
-    if (segment == NULL)
+    if (segment == NULL || scratch == NULL || scratch_len == 0)
     {
         return;
     }
@@ -2050,7 +2053,7 @@ static void upload_segment_until_acked(upload_segment_t *segment,
             break;
         }
 
-        esp_err_t ret = upload_segment_file(segment, &timing);
+        esp_err_t ret = upload_segment_file(segment, &timing, scratch, scratch_len);
         if (ret == ESP_OK)
         {
             bool same_run = false;
@@ -2144,7 +2147,7 @@ static void upload_segment_until_acked(upload_segment_t *segment,
 
 static void upload_task(void *pvParameters)
 {
-    (void)pvParameters;
+    uint8_t *scratch = (uint8_t *)pvParameters;
 
     upload_segment_t queue_hint;
     while (1)
@@ -2161,7 +2164,10 @@ static void upload_task(void *pvParameters)
             continue;
         }
 
-        upload_segment_until_acked(&segment, scan_us);
+        upload_segment_until_acked(&segment,
+                                   scan_us,
+                                   scratch,
+                                   SEGMENT_UPLOAD_IO_BUFFER_BYTES);
     }
 }
 
@@ -2189,15 +2195,27 @@ static esp_err_t ensure_upload_task(void)
             continue;
         }
 
+        uint8_t *scratch = heap_caps_malloc(SEGMENT_UPLOAD_IO_BUFFER_BYTES,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         TaskHandle_t new_task_handle = NULL;
-        esp_err_t ret = xTaskCreate(upload_task,
-                                    "seg_upload",
-                                    SEGMENT_UPLOAD_TASK_STACK_SIZE,
-                                    NULL,
-                                    SEGMENT_UPLOAD_TASK_PRIORITY,
-                                    &new_task_handle) == pdPASS
-                            ? ESP_OK
-                            : ESP_ERR_NO_MEM;
+        esp_err_t ret = ESP_OK;
+        if (scratch == NULL)
+        {
+            ESP_LOGE(TAG,
+                     "Failed to allocate %u-byte internal uploader I/O buffer",
+                     (unsigned)SEGMENT_UPLOAD_IO_BUFFER_BYTES);
+            ret = ESP_ERR_NO_MEM;
+        }
+        else if (xTaskCreate(upload_task,
+                             "seg_upload",
+                             SEGMENT_UPLOAD_TASK_STACK_SIZE,
+                             scratch,
+                             SEGMENT_UPLOAD_TASK_PRIORITY,
+                             &new_task_handle) != pdPASS)
+        {
+            heap_caps_free(scratch);
+            ret = ESP_ERR_NO_MEM;
+        }
 
         taskENTER_CRITICAL(&runtime_init_spinlock);
         if (ret == ESP_OK)
@@ -2273,7 +2291,7 @@ esp_err_t audio_segment_recorder_start(void)
     }
 
     bool can_accept = false;
-    if (storage_can_accept(WAV_HEADER_SIZE + SEGMENT_UPLOAD_CHUNK_BYTES,
+    if (storage_can_accept(WAV_HEADER_SIZE + SEGMENT_STORAGE_START_PROBE_BYTES,
                            &can_accept) != ESP_OK ||
         !can_accept)
     {
