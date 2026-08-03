@@ -318,9 +318,11 @@ FIFO PSRAM publication/drain topology, final-partial closure, and evidence
 records. Corrected physical run `esp32s3-dev-130129668` now supports its
 whole-buffer cadence, end-to-end duration agreement, final-partial closure,
 and run-scoped capture/writer health under concurrent normal-Wi-Fi uploads.
-Boundary listening and audio quality, exact sample-level F8 evidence,
-filesystem/power-loss durability, and B5's complete live-task procedure remain
-open; this run is not a broader lifecycle- or demo-complete claim.
+Exact lossless concatenation and operator listening across all 23 boundaries
+passed K4 with no findings for B1, B3, B4, B6, or B7. Exact sample-level F8
+evidence, filesystem/power-loss durability, and B5's combined loaded
+live-task/K4 procedure remain open; this run is not a broader lifecycle- or
+demo-complete claim.
 
 ## 5. Wi-Fi and sequential uploader
 
@@ -649,8 +651,8 @@ and uploader diagnostics reported no failed result, and the run window had no
 panic, reboot, disconnect, or I2S, capture, recorder, writer, storage, or ring
 failure pattern. Terminal `local_gap_count`, `storage_overflow_count`, and
 upload retries were all zero. This is strong run-scoped B5 support, but complete
-B5 remains open because the required live task-list inspection and concurrent
-K4 boundary-listening procedure were not recorded.
+B5 remains open because the required live task-list inspection and combined
+loaded live-task/K4 procedure were not recorded as the final B5 check.
 
 Receiver evidence contains 24 WAVs, 24 per-segment summaries, and `summary.json`.
 Indexes are exactly 1 through 24 with no missing or duplicate index; every
@@ -666,21 +668,36 @@ contains `8.448 s` / `540,672` PCM bytes, finalized `1.090 s` after Stop,
 received its matching ACK `2.370 s` after Stop, and completed cleanup `2.633 s`
 after Stop.
 
+For K4, the derived `k4-lossless-concatenation.wav` is uncompressed 16 kHz,
+16-bit, two-channel PCM with `3,832,832` frames, `15,331,328` decoded PCM
+bytes, and a `239.552 s` duration. Its decoded PCM SHA-256
+`ce0f3c0adb600e0fb16bb26656e331520f99055b1ddac6dad55b0fbb41eaf4de`
+exactly matches the ordered decoded PCM from source indexes 1 through 24. The
+operator listened across every one of the 23 boundaries and reported `No
+findings`: no obvious gap, corruption, or repetition, and no findings for B1,
+B3, B4, B6, or B7. The derived WAV container SHA-256 is
+`126d9921dd47145b604bcbdc6dcb42e36a22edbc152cdd92afc1d03372c0f05b`.
+It remains excluded from the evidence manifest because it is a derived
+listening artifact; the sanitized validation and observation record is sealed
+instead, while the original receiver WAVs remain sealed.
+
 The evidence was initially sealed with a passing manifest. During a later
 operator listening workflow the receiver artifacts were moved out and the
 evidence root temporarily disappeared. After the non-receiver evidence was
 restored, each of the 49 surviving receiver files matched its original manifest
 hash before being copied back; the untouched original 58-entry manifest then
 passed before the K5 operator observation was added, and the final 59-entry
-manifest passes. This content integrity is sufficient for engineering
+manifest passed. The K4 operator observation and validation record then became
+the sixtieth sealed entry, and the final 60-entry manifest passes. This content
+integrity is sufficient for engineering
 acceptance of the run, but the temporary movement means custody is not an
-uninterrupted forensic chain. The operator-created joined MP3 is excluded from
-the evidence bundle.
+uninterrupted forensic chain. The operator-created joined MP3 and derived
+lossless joined WAV are excluded from the evidence bundle.
 
 This evidence step traces primarily to E8 and passes that requirement for the
 corrected run. It supplies supporting physical evidence for E5, J4, and J5 and
 run-scoped support for B5, but does not independently close those wider
-requirements. K4 listening, K8 outage/catch-up, K9 sleep/double-tap/count
+requirements. K8 outage/catch-up, K9 sleep/double-tap/count
 verification, F1/F3/F5 durability, the remaining normative gaps, and the
 overall demo-completion gate remain open. Historical failed-run evidence
 remains preserved in ignored evidence directories, and the lowest-index
@@ -953,10 +970,11 @@ display activity, and cleanup. Its startup trace shows capture/recorder
 resources before uploader startup; the run reported no I2S, recorder, writer,
 publication, or allocation failure, and terminal `local_gap_count` and
 `storage_overflow_count` were both zero. K5 also passed. However, the required
-live task-list inspection was not recorded and the concurrent K4
-boundary-listening procedure was not performed, so this run is supporting B5
-evidence rather than a complete B5 pass. Heap diagnostics remain context, not
-an additional arbitrary threshold.
+live task-list inspection was not recorded. K4 subsequently passed for this
+same loaded run, but the combined loaded live-task/K4 procedure was not
+recorded as the final B5 check, so this run is supporting B5 evidence rather
+than a complete B5 pass. Heap diagnostics remain context, not an additional
+arbitrary threshold.
 
 ## 10. Configuration and secret boundaries
 
@@ -1096,9 +1114,9 @@ evidence and every K1-K9 condition needs physical-board evidence.
 | --- | --- | --- |
 | Board, display, microphone/I2S, wear-levelled FATFS initialization | **Implemented / Unverified** | Corrected run `esp32s3-dev-130129668` mounted the full `7,237,632`-byte usable volume and completed `239.569 s` of microphone/Wi-Fi operation without panic or reboot. Display K9, failure, and reboot behavior still need targeted board evidence. |
 | PSRAM ring and writer startup | **Implemented / Unverified** | The corrected run exercised the 4 MiB ring and priority-5 writer across 24 segments with a 22-slot maximum high-water and no allocation or writer failure; the complete live-task inspection remains unrecorded. |
-| PCM WAV creation, Stop boundary, and nominal 10-second rotation | **Implemented / Unverified** | The corrected run produced twenty-three 10.048-second/643,072-byte full segments plus one 8.448-second/540,672-byte final partial with a 17 ms receiver/session duration difference. Boundary listening and exact sample-level F8 behavior remain unverified. |
+| PCM WAV creation, Stop boundary, and nominal 10-second rotation | **Implemented / Unverified** | The corrected run produced twenty-three 10.048-second/643,072-byte full segments plus one 8.448-second/540,672-byte final partial with a 17 ms receiver/session duration difference. Exact lossless K4 boundary listening passed with no findings; exact sample-level F8 behavior remains unverified. |
 | STA Wi-Fi and reconnect | **Implemented / Partial** | Event-driven connection exists; UI starts Ready before connection and Start is not gated. |
-| Capture priority / B5 | **Implemented / Unverified** | The corrected run completed concurrent capture, writes, current-buffer uploads, UI activity, and cleanup with zero reported I2S/publication/write/allocation failures and zero terminal gap/overflow counters; K5 passed. The full live-task inspection and concurrent K4 listening procedure remain unrecorded, so complete B5 stays open. |
+| Capture priority / B5 | **Implemented / Unverified** | The corrected run completed concurrent capture, writes, current-buffer uploads, UI activity, and cleanup with zero reported I2S/publication/write/allocation failures and zero terminal gap/overflow counters; K5 and K4 passed. The full live-task inspection and combined loaded live-task/K4 final procedure remain unrecorded, so complete B5 stays open. |
 | Storage/ring failure / F6 | **Implemented / Unverified** | Ring full and asynchronous writer failures latch the first result, close admission, coordinate drain/finalization where valid, preserve finalized audio, avoid unfinished enqueue, and surface `Storage error`; board fault behavior is unverified. |
 | Sequential upload and closed-file isolation | **Implemented / Unverified** | One worker delivered and cleaned all 24 corrected-run segments exactly once and in index order while capture continued. Targeted active/unfinished-file exclusion and failure/retry evidence remain unverified. |
 | E8 uploader-buffer correction and aggregate timing | **Implemented; E8 physically passed** | Run `esp32s3-dev-130129668` passed E8 for all 23 full segments at `4.821 / 7.099696 / 8.123 s` min/mean/max finalize-to-ACK, with `4,188` bytes minimum uploader stack. Mean total attempt was `7.941675 s`; the 1.877-second worst-case margin is one-run evidence, not a general repeatability claim. |
@@ -1107,7 +1125,7 @@ evidence and every K1-K9 condition needs physical-board evidence.
 | Retry metadata and interrupted commit recovery | **Implemented / Unverified** | Canonical metadata is write-once, retries update RAM/headers, and a valid temporary sidecar can be promoted; failure/reboot behavior needs physical proof. |
 | Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | Scanning/recovery and non-formatting mount failure exist, but the failed FATFS run reported zero free space and an unreadable retained WAV after panic reboot. The exact corruption mechanism and filesystem-wide recovery remain unresolved. |
 | Sixty-second outage capacity / F7 | **Partial / Unverified** | The checkpoint's empty FATFS reported `7,237,632` usable free bytes, passing the `5,210,464`-byte K8 precondition. The 60-second outage/catch-up run itself was not performed. |
-| Lifecycle evidence | **Implemented / Unverified** | The corrected run passed E8, K1-K3, and K5-K7 plus the uploader stack gate. K4 and K9 were not established, K8 was not performed, wider normative and durability gaps remain, and the demo is incomplete. |
+| Lifecycle evidence | **Implemented / Unverified** | The corrected run passed E8 and K1-K7 plus the uploader stack gate. K9 was not established, K8 was not performed, wider normative and durability gaps remain, and the demo is incomplete. |
 | Minimal receiver | **Implemented** | Route, fail-closed token validation, idempotence, artifacts, summaries, conflict handling, and the injective/path-safe run-directory mapping with exact identity and length checks are receiver-tested. |
 | Start/Stop-only interface | **Implemented** | No Play or local playback path remains. |
 | Wi-Fi status and upload counts | **Partial** | Recorder counters exist, but the UI does not show Wi-Fi, uploaded, or pending values. |
@@ -1145,15 +1163,15 @@ requirements.
 | A1, A2 | Sections 2, 3, 11 | Required flow implemented in part; end-to-end proof unverified |
 | A3, A5 | Sections 1, 13 | Implemented as scope guardrails |
 | A4 | Sections 1, 2, 11 | Supported board completed the corrected FATFS capture/upload run; remaining acceptance evidence is incomplete |
-| B1, B3, B4 | Sections 4, 11 | Unverified listening/format decisions |
+| B1, B3, B4 | Sections 4, 11 | Exact lossless concatenation of the 24 corrected-run WAVs passed K4 listening across all 23 boundaries with no findings; the current stereo PCM path remains |
 | B2 | Sections 1, 4, 6 | Implemented 16 kHz, PCM16, two-channel path |
-| B5 | Sections 4, 5, 9, 11, 12 | Implemented/unverified; the corrected current-buffer run reported zero capture/writer/allocation failures and zero terminal gap/overflow counters and passed K5, but the complete live-task inspection and concurrent K4 listening procedure remain open |
-| B6, B7 | Sections 4, 9, 11 | PSRAM decoupling and FIFO rotation are implemented; audible continuity and exact boundary behavior remain unverified on hardware |
+| B5 | Sections 4, 5, 9, 11, 12 | Implemented/unverified; the corrected current-buffer run reported zero capture/writer/allocation failures and zero terminal gap/overflow counters and passed K4/K5, but the complete live-task inspection and combined loaded live-task/K4 final procedure remain open |
+| B6, B7 | Sections 4, 9, 11 | Structured run evidence supports PSRAM decoupling and FIFO rotation, and operator K4 listening to the exact ordered concatenation found no obvious gap, corruption, or repetition across all 23 corrected-run boundaries; exact sample-level F8 proof remains open |
 | B8 | Sections 1, 13 | Implemented by absence of DSP |
 | C1, C5 | Sections 1, 4, 13 | Implemented uncompressed first proof |
 | C2, C3, C4 | Sections 1, 13 | Future gates only; no codec is present |
 | D1, D8 | Sections 4, 10 | Nominal whole-buffer target implemented and exercised for 23 corrected-run full files: 10.048 seconds/643,072 bytes, actual duration metadata, nominal index-derived starts |
-| D2, D3, D5, D7 | Sections 4, 11 | FIFO writer lifecycle and unchanged duration decision are implemented; corrected-run cadence and ordered artifacts passed, but audible boundary continuity is unverified |
+| D2, D3, D5, D7 | Sections 4, 11 | FIFO writer lifecycle and unchanged duration decision are implemented; corrected-run cadence, ordered artifacts, and audible K4 boundary continuity passed |
 | D4 | Sections 4, 5, 9 | Closed-only durability, strict validation, and reservations implemented; physical active/unfinished-WAV exclusion unverified |
 | D6 | Sections 4, 6, 8 | Corrected-run Stop physically produced and delivered a nonempty 8.448-second/540,672-byte final partial; exact sample-level admission-boundary evidence remains incomplete |
 | E1, E2 | Sections 5, 10 | Implemented STA auto-connect configuration |
@@ -1186,7 +1204,7 @@ requirements.
 | I7, I8 | Sections 7, 10 | Implemented raw-audio/manual-retention demo boundary |
 | J1, J2, J3, J5 | Sections 1, 5, 9, 13 | Fixed scope constraints; measured uploader throughput justified only one bounded 16,384-byte internal task-lifetime buffer, and corrected-run stack/heap diagnostics support that choice without authorizing broader battery, Bluetooth, memory, or power optimization |
 | J4 | Sections 5, 11 | The corrected run supplies supporting physical evidence for microphone capture, normal Wi-Fi, and concurrent upload; wider hardware acceptance remains incomplete |
-| K1, K2, K3, K4 | Section 11 | Corrected run `esp32s3-dev-130129668` passed K1 at 239.569 seconds, K2 with exact indexes 1..24, and K3 with a 17 ms duration difference; K4 listening was not established |
+| K1, K2, K3, K4 | Section 11 | Corrected run `esp32s3-dev-130129668` passed K1 at 239.569 seconds, K2 with exact indexes 1..24, K3 with a 17 ms duration difference, and K4 across all 23 exact lossless boundaries with no findings |
 | K5, K6, K7 | Sections 5, 8, 11 | The corrected run passed K5 with 23 pre-Stop ACKs plus the operator's Recording-to-Stopped observation, K6 with peak pending 1 and zero 2.370 seconds after Stop, and K7 with the 8.448-second final partial ACKed 2.370 seconds after Stop |
 | K8 | Sections 5, 8, 11, 12 | The usable-space precondition passed at 7,237,632 bytes; the separate 60-second outage/catch-up run remains unverified |
 | K9 | Sections 3, 11, 12 | Wake path exists and a 200 ms count/state verification procedure is defined; physical evidence is unverified |
