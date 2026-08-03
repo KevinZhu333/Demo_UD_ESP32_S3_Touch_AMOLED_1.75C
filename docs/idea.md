@@ -25,6 +25,15 @@ that reaches or exceeds the target. With the current 1,024-frame buffers, a
 full segment is 10.048 seconds and 643,072 PCM bytes—small enough for fast
 feedback and several locally queued segments.
 
+The approved device-storage backend is one read/write FATFS volume over
+ESP-IDF wear levelling on the existing internal-flash `storage` partition. It
+replaces SPIFFS rather than adding a second backend. Existing WAV and metadata
+sidecar names, ordering, checksums, retries, retention, acknowledgment-driven
+deletion, reboot recovery, and Start gating remain unchanged. A mount failure
+must stop startup visibly without automatic formatting. Creating or resetting
+the filesystem remains a separately authorized, destructive operator action;
+ordinary `idf.py flash` must never overwrite the storage partition.
+
 A segment becomes part of the durable upload set only after its WAV and
 metadata are finalized. An unfinished active WAV is outside the durability
 promise: after sudden power loss it is not recovered for this demo and is

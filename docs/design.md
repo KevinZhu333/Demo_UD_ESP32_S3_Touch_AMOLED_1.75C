@@ -1,7 +1,7 @@
 # ESP32 Device-to-Cloud Audio Demo Design
 
 > **Status:** v1 · Partially implemented
-> **Date:** 2026-07-31
+> **Date:** 2026-08-03
 > **Role:** This document describes how the agreed demo contract in
 > [spec.md](spec.md) is or will be implemented. It does not redefine that
 > contract. Proposed changes are agreed first in [idea.md](idea.md), promoted
@@ -52,7 +52,7 @@ flowchart LR
     UI --> CAP
     CAP --> RING["Fixed 4 MiB PSRAM PCM ring"]
     RING --> WRITER["Priority-5 segment writer"]
-    WRITER --> ACTIVE["Active WAV on SPIFFS"]
+    WRITER --> ACTIVE["Active WAV on wear-levelled FATFS"]
     ACTIVE -->|"close header + metadata"| CLOSED["Durable closed segment"]
     CLOSED --> Q["Sequential uploader"]
     Q -->|"HTTP POST over Wi-Fi"| API["Minimal FastAPI receiver"]
@@ -77,7 +77,7 @@ its artifacts.
 | Transport | Sequential HTTP POST of closed WAV files |
 | Demo endpoint | `http://<host>:8000/v1/device/audio-segments` on the same LAN; `<host>` is operator-selected local configuration |
 | Receiver | One FastAPI process for one demo device |
-| Persistence | SPIFFS on device; ordinary files on receiver |
+| Persistence | One wear-levelled FATFS volume on device; ordinary files on receiver |
 
 ## 3. Device UI state machine
 
@@ -162,8 +162,10 @@ error` presentation and G7/G9 completion gate are also missing.
    publishes one complete 4,096-byte block. Outside the session, drained PCM is
    discarded.
 3. The priority-5 writer consumes published ring slots in FIFO order. It
-   performs the SPIFFS capacity check and append without the recorder/session
-   lock, then advances the tail only after the complete block write succeeds.
+   selects only contiguous same-segment spans of at most 8 slots/32,768 bytes,
+   performs the FATFS capacity check and one direct append without the
+   recorder/session lock, then advances the tail only after the complete batch
+   and any required rotation succeed.
 4. At the fixed segment boundary, the writer rewrites the WAV header, flushes
    and closes the file, persists its upload metadata, makes it eligible for
    upload, and opens the next placeholder. Capture continues to publish while
@@ -193,11 +195,25 @@ query, allocation, filesystem operation, rotation, or per-buffer log.
 The PSRAM ring is one contiguous 4,194,304-byte allocation with 1,024 fixed
 slots, or 65.536 seconds at the current format. It is allocated with explicit
 external-RAM capabilities and never falls back to internal RAM. A single
-priority-5 writer selects the tail while the count still includes it, releases
-the recorder/session mutex for capacity checks and all file/metadata I/O, and
-advances the tail and count only after one complete successful append. The
+priority-5 writer selects a contiguous tail batch while every selected slot
+remains counted, releases the recorder/session mutex for capacity checks and
+all file/metadata I/O, and advances the tail and count only after the complete
+batch and any required rotation/open succeed. A batch is bounded by 8 slots,
+the ring wrap, and the current segment remainder. While admission is open, the
+writer waits for that bounded batch or segment remainder; after Stop or another
+admission closure it drains any smaller published span immediately. The
 priority-7 capture task remains above the priority-6 display worker and every
 other application-controlled task.
+
+The capacity query covers the complete selected batch and retains the existing
+64 KiB free-space reserve. If that batch does not fit but one 4,096-byte slot
+still satisfies the same reserve test, the writer appends that one slot instead
+of rejecting PCM that the previous single-slot path could accept. A failed
+capacity query never enters that fallback and instead follows the existing
+fail-closed storage-error path. The selected full span or one-slot fallback is
+counted in the segment timing even when its final capacity result rejects it.
+The writer issues one `fwrite` directly from the selected contiguous PSRAM span
+and uses no staging buffer or additional PCM copy.
 
 The writer rotates after accumulated PCM reaches the configured threshold of
 `CONFIG_AUDIO_SEGMENT_SECONDS * 64,000` bytes. Each admitted buffer is 1,024
@@ -207,14 +223,15 @@ after buffer 157 at 643,072 PCM bytes and 10.048 seconds. The overshoot is less
 than one buffer; no admitted buffer is intentionally split, repeated, or
 discarded. Metadata preserves the actual byte-derived duration, while
 `segment_start_ms` remains the nominal index-derived offset. The next segment
-index is opened after the previous header and metadata are finalized.
+index is opened after the previous header and metadata are finalized. A writer
+batch never crosses that 157-slot boundary.
 
 The current local artifacts are:
 
 ```text
-<SPIFFS mount>/segment_000001.wav
-<SPIFFS mount>/segment_000001.meta.json
-<SPIFFS mount>/segment_000001.meta.json.tmp  # only during an interrupted metadata commit
+<FATFS mount>/segment_000001.wav
+<FATFS mount>/segment_000001.meta.json
+<FATFS mount>/segment_000001.meta.json.tmp  # only during an interrupted metadata commit
 ```
 
 The active WAV is outside the durability promise and never upload-eligible.
@@ -274,14 +291,27 @@ nonempty segment is finalized, or after a writer failure ends that segment:
 diagnostic_event=writer_segment_timing event_monotonic_ms=<n> run_id=<id> segment_index=<n> slot_count=<n> ring_high_water_slots=<n> storage_can_accept_total_us=<n> storage_can_accept_max_us=<n> fwrite_total_us=<n> fwrite_max_us=<n> header_us=<n> flush_us=<n> fsync_us=<n> close_us=<n> metadata_us=<n> next_segment_open_us=<n> result=<esp_err> next_open_result=<esp_err|not_run>
 ```
 
-After each slot's I/O, the writer samples the ring high-water value while it
+On a short `fwrite`, the writer also emits one failure-only record:
+
+```text
+Segment fwrite failed requested_bytes=<n> returned_bytes=<n> ferror=<n> errno=<saved errno>
+```
+
+It clears `errno` immediately before the append and saves both `errno` and
+`ferror` immediately afterward. Successful batches add no per-batch log. A
+short write remains terminal: the writer does not retry a remainder, release
+the selected slots, rotate, finalize, or enqueue the unfinished WAV.
+
+After each batch's I/O, the writer samples the ring high-water value while it
 owns the recorder/session lock and immediately before a successful tail/count
-decrement; the same post-I/O sample occurs before terminal error handling when
-the slot is not released. No counter or logging was added to the capture path.
-The capacity-query and append metrics are only cumulative and maximum monotonic
-durations for the segment, not per-slot records. The remaining fields time the
-segment's existing finalization stages and, for a full rotation, the existing
-next-file open.
+decrement; across rotation the sample remains attributed to the completed
+segment. The same post-I/O sample occurs before terminal error handling when
+the batch is not released. `slot_count` still counts PCM slots, not append
+calls. No counter or logging was added to the capture path. The capacity-query
+and append metrics are only cumulative and maximum monotonic durations for the
+segment, not per-batch records. The remaining fields time the segment's
+existing finalization stages and, for a full rotation, the existing next-file
+open.
 
 The lifecycle is **implemented in source**, including the exact Stop boundary,
 FIFO PSRAM publication/drain topology, final-partial closure, and evidence
@@ -297,7 +327,7 @@ the physical no-gap/listening run remains deciding evidence.
 - ESP-IDF initializes one STA/client interface and automatically joins the
   configured network.
 - Recording has priority over networking. A transient disconnect leaves closed
-  segments on SPIFFS and does not end the session.
+  segments on the wear-levelled FATFS volume and does not end the session.
 - One worker uploads one segment at a time. After every queue wake or timeout,
   it scans durable storage and selects the lowest pending segment index; the
   queue is only a wake hint and never authorizes a later identity to overtake
@@ -341,7 +371,7 @@ Each selected uploader attempt now emits one bounded aggregate diagnostic
 record:
 
 ```text
-diagnostic_event=uploader_attempt_timing event_monotonic_ms=<n> run_id=<id> segment_index=<n> retry_number=<n> filesystem_scan_performed=<true|false> filesystem_scan_us=<n> reservation_validation_us=<n> sha256_us=<n> http_open_header_us=<n> wav_fread_total_us=<n> socket_write_total_us=<n> response_ack_read_us=<n> ack_cleanup_total_us=<n> ack_cleanup_attempts=<n> total_attempt_us=<n> result=<esp_err>
+diagnostic_event=uploader_attempt_timing event_monotonic_ms=<n> run_id=<id> segment_index=<n> retry_number=<n> filesystem_scan_performed=<true|false> filesystem_scan_us=<n> reservation_validation_us=<n> sha256_us=<n> http_open_header_us=<n> wav_fread_total_us=<n> socket_write_total_us=<n> response_ack_read_us=<n> ack_cleanup_total_us=<n> ack_cleanup_attempts=<n> uploader_task_min_free_stack_bytes=<n> total_attempt_us=<n> result=<esp_err>
 ```
 
 The first attempt selected after a filesystem scan reports that scan; a retry
@@ -357,6 +387,11 @@ unchanged stages such as the Wi-Fi wait and resource cleanup. These records do
 not change task priorities, Wi-Fi policy, HTTP buffers, chunks, timeouts or
 connection behavior, segment/PCM settings, uploader count/order, retry
 behavior, durability, acknowledgment cleanup, or storage-capacity semantics.
+`uploader_task_min_free_stack_bytes` is ESP-IDF's byte-valued task-lifetime
+minimum free stack, sampled after selection/reservation, SHA, HTTP open, body
+send, ACK parsing, and cleanup or failure release as those stages are reached.
+Every attempt, including a pre-POST failure, reports the minimum from its
+reached boundaries; there is no per-chunk stack log.
 
 ### E8 strong-RF diagnostic baseline
 
@@ -381,16 +416,107 @@ run exceeded the latency threshold and did not maintain regular writer
 finalization, but the missing continuous-reachability precondition prevents it
 from conclusively adjudicating E8. E8 remains **Partial / Unverified**.
 
-The closed-file and retry paths are **implemented in source**. The finalized
-and ACK lifecycle records provide the timestamp source for E8, and the bounded
-writer/uploader records provide diagnostic stage timings. A short physical
-timing rerun is still required to identify the slow stages and determine
-whether any narrowly scoped fix is justified. Physical proof that no active WAV
-is posted, every full-segment finalize-to-ACK interval is below 10 seconds on
-deterministic normal Wi-Fi, live ordering and throughput during disconnect
-recovery, reboot recovery, and absence of capture gaps remains **unverified**.
-The lowest-index selection rule itself is implemented in source. F1, F3, and
-F5 remain partial for the independent filesystem risks in Section 8.
+The subsequent authoritative pre-batching run `esp32s3-dev-49267550` held
+`−65 dBm` RSSI and passed all 908 of 908 reachability probes. All seven full
+segments exceeded E8, and their average finalization interval was `24.468 s`.
+`fwrite` consumed 92.37% of measured writer time. All eight artifacts,
+including the final partial, received matching acknowledgments and completed
+cleanup with zero device-reported gaps, storage overflows, or upload retries.
+With continuous receiver reachability proven, that pre-batching firmware
+conclusively failed E8.
+
+The superseded 16-slot batching run `esp32s3-dev-23043921` held `−62 dBm`
+RSSI and passed all 1,762 of 1,762 reachability probes. Its first
+16-slot/65,536-byte append took `1.082373 s` and returned `ESP_FAIL`; the
+session stopped after `2.087 s` with `finalized=0`, `uploaded=0`,
+`local_gap_count=1`, and `storage_overflow_count=0`. The unfinished WAV was
+not uploaded. The failure occurred before E8 could produce a
+finalize-to-matching-ACK sample, so K5, K6, and K7 were not established; their
+timing thresholds were not measured by this run.
+
+The saved preflight SPIFFS image proved deleted-page GC exhaustion: it
+contained 26,814 deleted pages, zero allocated pages, 66 free lookup entries,
+and only four wholly free blocks. `esp_spiffs_info()` reported `used=0`
+because it counted allocated rather than deleted pages. The SPIFFS free-page
+formula yielded 36 initially usable pages. A 65,536-byte append plus one
+251-byte SPIFFS data page required 263 pages, while
+`CONFIG_SPIFFS_GC_MAX_RUNS=10` could reclaim at most another 150, for about
+186 total. The 16-slot batching implementation therefore failed physical
+verification.
+
+The authoritative eight-slot SPIFFS run `esp32s3-dev-194311676` recorded for
+`184.566 s` at `−76 dBm` RSSI while all 6,647 of 6,647 receiver-reachability
+probes passed. It produced 18 full segments and one nonempty final partial,
+with zero device-reported gaps, storage overflows, or upload retries and zero
+receiver checksum corruption, missing indexes, or duplicates. The objective
+K1-K3 measurements passed, K5 passed because matching acknowledgments arrived
+while Recording remained active, and K4 was not established because the
+ordered boundaries were not listened to.
+
+Eight-slot batching completed that sustained run without a writer failure, but
+the superseded SPIFFS implementation still failed its normal-Wi-Fi timing
+requirements. Thirteen of 18 full segments exceeded E8, with a maximum
+finalize-to-matching-ACK latency of `193.471 s`. Early full-segment cadence was
+approximately `10.042 s`, then pressure-phase cadence degraded to approximately
+`22.750 s`; ring high-water reached 732 of 1,024 slots. K6 failed with a peak
+pending count of 10 and pending zero only `157.068 s` after Stop. K7 failed
+because the final partial ACK arrived `157.068 s` after Stop and cleanup
+completed `157.918 s` after Stop. The final read-only SPIFFS image contained
+26,811 deleted entries, 69 free entries, and four wholly free blocks.
+
+The first physical FATFS run `esp32s3-dev-225302680` began on a freshly
+provisioned empty volume reporting total/free
+`7,237,632 / 7,237,632` bytes. Start was admitted and segment 1 finalized
+correctly after `10.048 s` with `643,072` PCM data bytes. About `414 ms` after
+that finalization, or `10.978 s` after Start, the priority-3 `seg_upload` task
+overflowed its fixed 8,192-byte stack before any request reached the receiver.
+All 4,071 of 4,071 authoritative reachability probes passed. The panic reboot
+then mounted the same FATFS volume as total/free `7,237,632 / 0`. Finalized
+segment 1 remained discoverable, but its full-file SHA failed on each of 31
+retries and none reached HTTP; segment 2 remained unfinished.
+
+ELF/DWARF inspection proves an uploader stack deficit: the compiled
+`upload_task` and `upload_segment_file` fixed frames nested to 6,464 bytes
+before deeper FATFS, hashing, HTTP, logging, and RTOS calls. Corruption of the
+primary FAT after the panic is a high-confidence inference from the impossible
+zero-free-cluster result and bounded pre-crash allocation. Whether the panic
+interrupted a primary-FAT erase/write or prior stack memory corruption damaged
+filesystem state is not proven without a post-crash partition image. The run
+failed E8 and K5; K6 and K7 were not established because there was no Stop
+boundary or matching ACK. It also did not establish F1/F3/F5 reboot
+durability: segment 1 was retained by name but was not fully readable after
+reboot.
+
+The direct correction reuses one 2,048-byte automatic uploader scratch buffer
+sequentially for SHA reads, unchanged 2,048-byte HTTP body chunks, and the ACK
+body. It removes the separate SHA and ACK/body stack lifetimes without changing
+the uploader's fixed 8,192-byte stack, priority, protocol, ordering, retries,
+reservations, or cleanup. In the rebuilt optimized ELF, `upload_segment_file`
+is fully inlined into `upload_task`; the enclosing fixed frame is 3,808 bytes,
+a 2,656-byte reduction from the failed build's 6,464-byte nested footprint.
+This correction is **Implemented / Unverified** pending a fresh physical run;
+that run must report at least 2,048 bytes in
+`uploader_task_min_free_stack_bytes` after exercising SHA, POST, matching ACK,
+and cleanup.
+
+The closed-file and retry paths and the 8-slot/32,768-byte writer bound remain
+**implemented in source**. With no ring wrap and successful full-batch capacity
+checks, a normal full segment uses nineteen 8-slot direct PSRAM appends and one
+5-slot boundary remainder. The separate 65,536-byte storage reserve is
+unchanged. Replacing SPIFFS with one wear-levelled FATFS volume is the current
+narrow correction; it changes neither that batching state machine nor the
+uploader.
+
+The FATFS backend and uploader scratch correction are **Implemented /
+Unverified** until a fresh physical run proves them. E8 remains **Partial /
+Unverified**; K5-K7 were not established by the failed FATFS run, K8 was not
+performed, and broader demo completion is not claimed. The finalized and ACK
+lifecycle records remain the timestamp source for E8, and the bounded
+writer/uploader records remain the diagnostic stage timings. Historical
+failed-run evidence remains preserved in ignored evidence directories. The
+lowest-index selection rule itself is implemented in source. F1, F3, and F5
+remain partial for the observed post-panic corruption and the independent
+filesystem and power-loss risks in Section 8.
 
 This diagnostic step traces primarily to E8. Its writer aggregate can support
 B5 capture/writer contention evidence; its ordered attempt stages can support
@@ -522,9 +648,9 @@ demo.
 | Brief Wi-Fi loss | Keep recording; retain and later drain closed segments. | Retry path implemented; physical K8 test unverified. |
 | HTTP or ACK failure | Preserve WAV/metadata and retry sequentially. | Implemented with a 5-second retry delay; canonical metadata is not rewritten. Physical failure testing is unverified. |
 | Upload queue full | Preserve closed data for the authoritative lowest-index filesystem scan. | Implemented; the queue is only a wake hint, the overflow counter is incremented, and the overflow event is logged. |
-| Finalized segment awaiting ACK/cleanup | Retain its WAV and complete metadata until a matching ACK; then retry acknowledgment-driven cleanup until every artifact and reservation is gone. | **Partial / Unverified (F1).** Source retention and cleanup gating exist, but filesystem/power-loss behavior and board evidence are incomplete. |
+| Finalized segment awaiting ACK/cleanup | Retain its WAV and complete metadata until a matching ACK; then retry acknowledgment-driven cleanup until every artifact and reservation is gone. | **Partial / Unverified (F1).** Source retention and cleanup gating exist. The failed FATFS run retained segment 1 by name, but it was not fully readable after the panic reboot, so filesystem/power-loss durability is not established. |
 | Matching ACK | Delete the acknowledged WAV and sidecars to release storage, then release the reservation. | **Implemented (F2).** WAV-first cleanup retries without another POST if any deletion fails. |
-| Reboot with closed segments | Resume from persisted metadata after Wi-Fi returns. | **Partial / Unverified.** Canonical recovery and valid temporary-sidecar promotion exist, but physical reboot is unverified and filesystem-wide power-loss corruption recovery is unresolved. |
+| Reboot with closed segments | Resume from persisted metadata after Wi-Fi returns. | **Partial / Unverified.** Canonical recovery and valid temporary-sidecar promotion exist, but the panic reboot in `esp32s3-dev-225302680` left FATFS reporting zero free space and segment 1 failing full-file SHA. Filesystem-wide power-loss corruption recovery is unresolved. |
 | Power loss with active segment | Recovery is not required for this demo. | The active WAV is outside closed-segment durability, has no finalized metadata, and is never uploaded as-is. |
 | Storage reserve or PSRAM ring exhausted | Stop capture and show a visible error; never reduce quality, overwrite buffered PCM, or delete older audio. | **Implemented / Unverified (F6).** Admission closes, the first error is latched, valid published blocks drain/finalize in order where storage remains usable, and the UI enters `Storage error`; physical behavior is unverified. |
 | Stop with pending files | End session recording at the F8 lock boundary; continue discard-only I2S draining and pending uploads; show stopped until the G7 cleanup gate passes. | Recorder boundary/upload continuation implemented; UI progression missing. |
@@ -560,12 +686,13 @@ space. The conservative budget is:
 | **Required usable free space** | **5,210,464** | Approximately 5.21 MB |
 
 The configured raw storage partition is 7 MiB, or 7,340,032 bytes, leaving
-2,129,568 raw bytes above this estimate. SPIFFS overhead, prior artifacts, and
-unusable blocks mean that raw size alone is not proof. Before K8, the boot
-record must report `total - used >= 5,210,464` from `esp_spiffs_info`, with zero
-pre-existing segment artifacts or reservations. K8 remains the deciding live
-capacity/catch-up test. F7 is therefore **Partial / Unverified** until that
-boot report and the hardware outage run pass.
+2,129,568 raw bytes above this estimate. FAT tables, wear-levelling metadata,
+allocation rounding, and prior artifacts mean that raw size alone is not
+proof. Before K8, the boot record must report `free >= 5,210,464` from
+`esp_vfs_fat_info()`, with zero pre-existing segment artifacts or reservations.
+K8 remains the deciding live capacity/catch-up test. F7 is therefore
+**Partial / Unverified** until that boot report and the hardware outage run
+pass.
 
 ### Session and storage safety
 
@@ -588,23 +715,28 @@ recovery scope and may require manual demo reset. A canonical sidecar with no
 WAV, a WAV with no recoverable sidecar, canonical and temporary sidecars
 together, or malformed metadata is ambiguous. The worker preserves and reports
 such combinations rather than guessing, and Start remains blocked for manual
-recovery. Startup mounts SPIFFS with `format_if_mount_failed = false`; a mount
-failure preserves the partition, halts recording startup, and is surfaced as a
-visible startup error. Filesystem-wide corruption after power loss is not
-otherwise recovered. These residual risks and missing physical recovery
-evidence keep F3 and F5 partial, and prevent a complete F1 durability claim
-until filesystem and board evidence proves pre-ACK retention and the required
-cleanup gate. F2's
+recovery. Startup mounts wear-levelled FATFS with
+`format_if_mount_failed = false`; a mount failure preserves the partition,
+halts recording startup, and is surfaced as a visible startup error. The
+current implementation uses one read/write FATFS
+volume over ESP-IDF wear levelling, retains its wear-levelling handle for the
+mounted lifetime, disables automatic formatting, and uses two FAT copies.
+Filesystem-wide corruption after power loss is not otherwise recovered. These
+residual risks and missing physical recovery evidence keep F3 and F5 partial,
+and prevent a complete F1 durability claim until filesystem and board evidence
+proves pre-ACK retention and the required cleanup gate. F2's
 acknowledgment-driven deletion path is implemented independently of those
 remaining durability claims.
 
 The build defines an explicit `idf.py storage-flash` target that generates and
-writes an empty SPIFFS image. It intentionally omits `FLASH_IN_PROJECT`, so
-ordinary `idf.py flash` does not touch the storage partition. `storage-flash`
-is a destructive, operator-only first-provision/reset action and is permitted
-only when no pending audio must survive. Because it can destroy finalized
-audio, it is behavioral work traced to F1/F3/F5 and must be recorded in the
-verification evidence; it is not exempt as tooling-only work.
+writes an empty wear-levelled FATFS image with two FAT copies. It intentionally
+omits `FLASH_IN_PROJECT`, so ordinary `idf.py flash` does not touch the storage
+partition. `storage-flash` is a destructive, operator-only first-provision or
+deliberate-reset action and is permitted only when no pending audio must
+survive. Converting a board from the superseded SPIFFS format requires this
+separately authorized destructive action after review. Because it can destroy
+finalized audio, it is behavioral work traced to F1/F3/F5 and must be recorded
+in the verification evidence; it is not exempt as tooling-only work.
 
 ## 9. Task priorities and concurrency
 
@@ -612,7 +744,7 @@ verification evidence; it is not exempt as tooling-only work.
 | --- | --- | ---: | --- |
 | I2S read and PSRAM publication | `audio_capture` | 7 | Highest application-controlled priority; drains I2S and publishes one complete block through the short admission boundary. |
 | Rendering, timers, and touch dispatch | `lvgl` | 6 | ESP LVGL adapter worker. |
-| SPIFFS append, rotation, and in-session finalization | `audio_writer` | 5 | Sole PSRAM-ring consumer and active-WAV writer. |
+| FATFS append, rotation, and in-session finalization | `audio_writer` | 5 | Sole PSRAM-ring consumer and active-WAV writer. |
 | Start command and recorder initialization | `app_cmd` | 4 | Keeps storage setup out of the LVGL click callback. |
 | Sequential upload | `seg_upload` | 3 | Hashes and sends closed WAVs only. |
 | Application network orchestration | `defer_net`, `wifi_retry` | 3 | Starts Wi-Fi/recovery and schedules reconnect attempts. |
@@ -639,7 +771,7 @@ Within the recorder, its mutexes, Stop semaphore, ring, writer notification,
 and unchanged upload wake queue exist before the uploader task. These startup
 dependencies and the task table make B5's application-controlled priority and
 resource order mechanically inspectable. The fixed allocation is the targeted
-J5 correction for the measured SPIFFS-stall defect, not a general memory or
+J5 correction for the measured storage-stall defect, not a general memory or
 power optimization.
 
 B5 is **Implemented / Unverified** in source and build, but remains unverified
@@ -665,6 +797,18 @@ in local, Git-ignored `sdkconfig`:
 | `CONFIG_RUNTIME_CONFIG_DEVICE_ID` | Non-secret device identity |
 | `CONFIG_RUNTIME_CONFIG_COLLECTION_TOKEN` | Shared demo collection token |
 | `CONFIG_AUDIO_SEGMENT_SECONDS` | Fixed nominal whole-buffer-aligned segment target; agreed default 10 seconds |
+| `CONFIG_STORAGE_MOUNT_POINT` | Single wear-levelled FATFS VFS mount point |
+| `CONFIG_STORAGE_PARTITION_LABEL` | Internal-flash FATFS partition label |
+| `CONFIG_STORAGE_MAX_FILES` | Eight-file VFS limit for concurrent writer, uploader, scan, and metadata work |
+
+Tracked `sdkconfig.defaults` enables heap-backed FATFS long filenames with a
+64-character component limit, selects 4,096-byte FATFS and wear-levelling
+sectors, and the mount uses `CONFIG_WL_SECTOR_SIZE` as its allocation unit.
+This supports `segment_000001.meta.json` and its temporary form without placing
+credentials in tracked configuration. The mount uses two FAT copies and allows
+eight open files, covering the active writer, uploader, directory scan, and
+metadata operations that may overlap. FATFS hot-I/O buffers use internal RAM
+to prioritize storage throughput for E8.
 
 Upload is enabled only when SSID, password, endpoint, and token are all present.
 The current same-LAN URL is configuration, not a second protocol. Public
@@ -720,9 +864,9 @@ reservations at run start. Use these reproducible procedures:
 | Check | Procedure and pass condition |
 | --- | --- |
 | B5 | Inspect the live task list and startup log: capture is priority 7, the PSRAM writer is priority 5, capture remains strictly above every application-controlled display, command, network-orchestration, and upload task, and I2S plus the exact 4 MiB PSRAM ring, recorder synchronization, writer, and capture task initialize before uploader/network startup. During concurrent display, rotation, and upload load, observe no I2S read, ring allocation/publication, writer, recorder, or capture-task failure. The terminal same-run metadata/summary must report `local_gap_count == 0` and `storage_overflow_count == 0`; repeat the K4 and K5 checks under that load. |
-| E8 | For each nominal full segment in the normal-Wi-Fi run, pair the same-run/index `segment_event=finalized` and `segment_event=acked` records. Subtract their `event_monotonic_ms` values; every finalize-to-matching-ACK interval is less than 10 seconds. In the short diagnostic rerun, also preserve the matching writer-segment and uploader-attempt aggregate records to identify which existing stages consumed the interval; those records diagnose but do not replace the pass condition. |
+| E8 | For each nominal full segment in the normal-Wi-Fi run, pair the same-run/index `segment_event=finalized` and `segment_event=acked` records. Subtract their `event_monotonic_ms` values; every finalize-to-matching-ACK interval is less than 10 seconds. Preserve the matching writer-segment and uploader-attempt aggregate records to identify which existing stages consumed the interval; those records diagnose but do not replace the pass condition. After the scratch correction, exercise SHA, POST, matching ACK, and cleanup and require every emitted task-lifetime `uploader_task_min_free_stack_bytes` minimum to remain at least 2,048 bytes. |
 | G5 / E9 | While Wi-Fi remains connected and capture continues, force one retryable HTTP or mismatched-ACK failure for a known segment. Its WAV and canonical sidecar remain, its pending count stays nonzero, and `Upload error` appears without leaving the current lifecycle state. The indicator remains through retries and clears only when that same segment receives its matching ACK. The current UI is expected to fail until the deferred UI phase. |
-| F7 | Before K8, use the boot `esp_spiffs_info` record to verify usable free space is at least 5,210,464 bytes and inspect that no segment artifacts or reservations pre-exist. Raw partition size is not a pass condition; K8 is the deciding live capacity test. |
+| F7 | Before K8, use the boot `esp_vfs_fat_info()` record to verify usable free space is at least 5,210,464 bytes and inspect that no segment artifacts or reservations pre-exist. Raw partition size is not a pass condition; K8 is the deciding live capacity test. |
 | K1 | In the primary run, the same-run `session_event=stop_boundary` reports `session_duration_ms >= 120000`, with no intervening session stop or restart. |
 | K2 | Read terminal `finalized=T` from the same-run `session_event=stopped` record and require `T >= 1`. Same-run `segment_event=finalized` records must contain each index `1..T` exactly once. Receiver WAVs, per-segment summaries, and `summary.json` must independently describe exactly `1..T`, with matching received count, first/last indexes, and zero missing or duplicate indexes. |
 | K3 | Read `session_duration_ms` from the same-run `session_event=stop_boundary` record. Sum each receiver WAV's PCM duration as `frame_count / sample_rate * 1000`; the absolute difference from the device monotonic duration must be at most 1,000 ms. The device interval starts immediately after the first WAV opens successfully and ends when Stop acquires the recorder/session lock. |
@@ -742,12 +886,13 @@ Targeted storage-safety evidence must also show that an active WAV is never
 posted; Start is rejected while upload or ACK cleanup owns the namespace and
 succeeds after cleanup; HTTP failure preserves the WAV and canonical sidecar;
 a reboot resumes a closed segment; and a valid temporary sidecar is promoted.
-On an erased board, explicitly run `idf.py storage-flash` once and confirm the
-empty filesystem mounts. Then create a pending finalized segment, run ordinary
-`idf.py flash`, reboot, and verify that the storage survives and recovery
-uploads it. Separately inject a mount failure without running the destructive
-target; require the visible startup error and compare the storage partition
-before and after to prove it was unchanged.
+After review and separate authorization on a board whose pending audio may be
+destroyed, explicitly run `idf.py storage-flash` once to convert/provision the
+empty wear-levelled FATFS volume and confirm it mounts. Then create a pending
+finalized segment, run ordinary `idf.py flash`, reboot, and verify that storage
+survives and recovery uploads it. Separately inject a mount failure without
+running the destructive target; require the visible startup error and compare
+the storage partition before and after to prove it was unchanged.
 
 With the priority-7 capture/priority-5 writer topology, inspect the live
 application task priorities and repeat K4, K5, and K9 under concurrent display,
@@ -769,20 +914,20 @@ evidence and every K1-K9 condition needs physical-board evidence.
 
 | Area | Status | Evidence or gap |
 | --- | --- | --- |
-| Board, display, microphone/I2S, SPIFFS initialization | **Implemented / Unverified** | Current source builds under ESP-IDF 6.0; capture quality and runtime behavior still require the board. |
+| Board, display, microphone/I2S, wear-levelled FATFS initialization | **Implemented / Unverified** | Current source mounts one FATFS volume without automatic formatting and retains its wear-levelling handle; build evidence is software-only and runtime behavior still requires the board. |
 | PSRAM ring and writer startup | **Implemented / Unverified** | Startup requests exactly 4 MiB with external-RAM capabilities, creates the priority-5 writer before capture/network/upload, and visibly blocks Start on failure without fallback; allocation and task order need board evidence. |
 | PCM WAV creation, Stop boundary, and nominal 10-second rotation | **Implemented / Unverified** | The writer drains FIFO blocks and deterministically closes full segments at 10.048 seconds/643,072 PCM bytes while capture publishes independently; boundary quality and exact F8 timing are untested physically. |
 | STA Wi-Fi and reconnect | **Implemented / Partial** | Event-driven connection exists; UI starts Ready before connection and Start is not gated. |
 | Capture priority / B5 | **Implemented / Unverified** | Priority-7 capture performs only fixed-slot PSRAM admission, above priority-6 display and the priority-5 writer; zero I2S/publication/write/allocation failures and zero terminal gap/overflow counters under live concurrent load are not proven. |
 | Storage/ring failure / F6 | **Implemented / Unverified** | Ring full and asynchronous writer failures latch the first result, close admission, coordinate drain/finalization where valid, preserve finalized audio, avoid unfinished enqueue, and surface `Storage error`; board fault behavior is unverified. |
 | Sequential upload and closed-file isolation | **Implemented / Unverified** | One worker treats the eight-entry queue only as a wake hint and authoritatively scans the filesystem's lowest pending index through strict validation, reservations, ACK matching, and cleanup; live ordering and active-file exclusion need physical proof. |
-| E8 aggregate timing diagnostics | **Implemented / Unverified** | One bounded monotonic writer record per nonempty segment and one uploader record per selected attempt expose aggregate stage times without capture-path or per-slot/per-chunk logging. The strong-RF baseline exceeded the E8 latency threshold before instrumentation without proving continuous receiver reachability; a short physical timing rerun is pending, and no fix is claimed. |
-| Finalized retention / F1 | **Partial / Unverified** | Closed-only source retention and cleanup gating exist; filesystem/power-loss behavior and physical pre-ACK retention evidence remain incomplete. |
+| E8 storage/uploader correction and aggregate timing | **Implemented / Unverified** | Eight-slot SPIFFS batching failed E8 under pressure. The first FATFS run then exposed a proven uploader stack deficit before any POST. One 2 KiB scratch buffer is now reused across SHA/body/ACK and the unchanged 8 KiB task reports bounded lifetime minimum-free stack evidence; a fresh physical run is required. |
+| Finalized retention / F1 | **Partial / Unverified** | Closed-only source retention and cleanup gating exist; the failed FATFS run retained segment 1 by name but could not complete its SHA after the panic reboot, so physical pre-ACK readability and cleanup-gate evidence remain incomplete. |
 | ACK-driven deletion / F2 | **Implemented** | Matching ACK invokes WAV-first sidecar cleanup; deletion retries without reposting and releases the reservation only after success. |
 | Retry metadata and interrupted commit recovery | **Implemented / Unverified** | Canonical metadata is write-once, retries update RAM/headers, and a valid temporary sidecar can be promoted; failure/reboot behavior needs physical proof. |
-| Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | Scanning/recovery and non-formatting mount failure exist, but filesystem-wide power-loss corruption recovery and physical reboot/preservation evidence remain incomplete. |
+| Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | Scanning/recovery and non-formatting mount failure exist, but the failed FATFS run reported zero free space and an unreadable retained WAV after panic reboot. The exact corruption mechanism and filesystem-wide recovery remain unresolved. |
 | Sixty-second outage capacity / F7 | **Partial / Unverified** | The 5,210,464-byte usable-free-space budget fits below the 7 MiB raw partition, but boot-reported usable space and the K8 hardware outage/catch-up run are required. |
-| Lifecycle evidence | **Implemented / Unverified** | Current-run finalize/ACK counts, distinct cleanup, mutex-captured Stop duration, and coordinated writer completion exist; no complete physical log set is recorded. |
+| Lifecycle evidence | **Implemented / Unverified** | The authoritative SPIFFS run passed objective K1-K3 and K5 but failed E8, K6, and K7. The first FATFS run failed after 10.978 seconds from an uploader stack overflow; no matching ACK or Stop-boundary evidence existed. A fresh FATFS run is required. |
 | Minimal receiver | **Implemented** | Route, fail-closed token validation, idempotence, artifacts, summaries, conflict handling, and the injective/path-safe run-directory mapping with exact identity and length checks are receiver-tested. |
 | Start/Stop-only interface | **Implemented** | No Play or local playback path remains. |
 | Wi-Fi status and upload counts | **Partial** | Recorder counters exist, but the UI does not show Wi-Fi, uploaded, or pending values. |
@@ -803,9 +948,9 @@ evidence and every K1-K9 condition needs physical-board evidence.
 | HTTP files instead of WebSockets | Playable artifacts, simple retries and debugging | Roughly one request every 10 seconds, not sample-level live latency |
 | Uncompressed WAV/PCM | No codec risk and universal cloud readability | About 640 KB per nominal segment |
 | Nominal 10-second whole-buffer segments | Frequent feedback without splitting admitted buffers | Current full segments are 10.048 seconds; may cut through words |
-| Fixed 4 MiB PSRAM ring with one writer | Removes SPIFFS latency from priority-7 capture and absorbs ordinary uploader contention | Reserves 4 MiB for the demo and stops visibly instead of resizing or falling back |
+| Fixed 4 MiB PSRAM ring with one bounded-batch writer | Removes filesystem latency from priority-7 capture, reduces append overhead, and absorbs ordinary uploader contention | Reserves 4 MiB for the demo and may wait for up to 8 published slots during recording |
 | One sequential uploader with advisory wake queue | Authoritative lowest-index ordering and simple ownership | No parallel upload acceleration |
-| SPIFFS plus metadata sidecars | Reboot-visible queue and a bounded 60-second budget without another service | Usable-space boot proof and K8 remain; strict session gating and filesystem-level power-loss risk persist |
+| Wear-levelled FATFS plus metadata sidecars | Reboot-visible queue, two FAT copies, and a bounded 60-second budget without another service | Conversion is destructive; usable-space boot proof, power-loss evidence, and K8 remain |
 | Filesystem FastAPI receiver | Easy inspection and playback | One-device demo only; no production retention or scaling |
 | Shared demo token | Minimal access boundary | Not user authentication or production security |
 
@@ -822,7 +967,7 @@ requirements.
 | A4 | Sections 1, 2, 11 | Board support implemented; physical proof unverified |
 | B1, B3, B4 | Sections 4, 11 | Unverified listening/format decisions |
 | B2 | Sections 1, 4, 6 | Implemented 16 kHz, PCM16, two-channel path |
-| B5 | Sections 4, 5, 9, 11, 12 | Implemented/unverified; priority-7 fixed-slot capture, priority-5 writer, pre-network resource order, and writer-side aggregate contention timing are inspectable, but the zero-failure/zero-terminal-counter live-load procedure has not passed |
+| B5 | Sections 4, 5, 9, 11, 12 | Implemented/unverified; priority-7 fixed-slot capture, priority-5 bounded-batch writer, pre-network resource order, and writer-side aggregate contention timing are inspectable, but the zero-failure/zero-terminal-counter live-load procedure has not passed |
 | B6, B7 | Sections 4, 9, 11 | PSRAM decoupling and FIFO rotation are implemented; audible continuity and exact boundary behavior remain unverified on hardware |
 | B8 | Sections 1, 13 | Implemented by absence of DSP |
 | C1, C5 | Sections 1, 4, 13 | Implemented uncompressed first proof |
@@ -833,18 +978,18 @@ requirements.
 | D6 | Sections 4, 6, 8 | Stop closes admission, waits for the FIFO writer, and finalizes the nonempty partial or removes the placeholder; physical behavior unverified |
 | E1, E2 | Sections 5, 10 | Implemented STA auto-connect configuration |
 | E3 | Sections 3, 12 | Partial; Start gating is missing |
-| E4, E5, E7 | Sections 4, 5, 8, 9 | Capture/writer decoupling plus authoritative lowest-index filesystem selection, closed-only validation, and ordered aggregate attempt timings are implemented; live concurrent ordering proof is unverified |
+| E4, E5, E7 | Sections 4, 5, 8, 9 | Capture/batched-writer decoupling plus authoritative lowest-index filesystem selection, closed-only validation, and ordered aggregate attempt timings are implemented; live concurrent ordering proof is unverified |
 | E9 | Sections 3, 4, 5, 8, 11 | File retention/retry is implemented; the required persistent orthogonal `Upload error` UI and physical failure procedure remain partial/unverified |
 | E6 | Sections 2, 6 | Implemented HTTP POST only |
-| E8 | Sections 5, 11, 12 | Partial/unverified; the strong-RF baseline exceeded every observed full-segment latency threshold and writer interval was irregular, but continuous receiver reachability was not independently proven, so the trial does not conclusively adjudicate E8; aggregate diagnostics are implemented and a short physical timing rerun is pending |
+| E8 | Sections 4, 5, 11, 12 | Partial/unverified; SPIFFS conclusively failed E8, and the first FATFS run exposed a proven uploader stack deficit before a POST. The one-scratch uploader correction and bounded minimum-free-stack evidence need a fresh physical timing run |
 | E10 | Sections 2, 10 | Same-LAN HTTP implemented; public use requires HTTPS |
-| F1 | Sections 4, 6, 8, 12 | Partial/unverified; source retention exists, but filesystem/power-loss behavior and physical pre-ACK retention/cleanup-gate evidence remain incomplete |
+| F1 | Sections 4, 6, 8, 12 | Partial/unverified; source retention exists, but the panic-reboot run retained segment 1 by name without full-file readability, so physical pre-ACK retention/cleanup-gate evidence remains incomplete |
 | F2 | Sections 6, 8, 12 | Implemented WAV-first acknowledgment-driven cleanup without reposting |
-| F3 | Sections 5, 8, 12 | Partial/unverified; canonical/tmp recovery and non-formatting mount failure exist, but filesystem-wide corruption recovery and physical reboot evidence remain incomplete |
+| F3 | Sections 5, 8, 12 | Partial/unverified; canonical/tmp recovery and non-formatting FATFS mount failure exist, but the observed post-panic zero-free-space state and failed SHA leave filesystem-wide corruption recovery unresolved |
 | F4 | Section 8 | Intentional demo limitation |
-| F5 | Sections 4, 5, 8, 12 | Partial/unverified; reservations, Start gating, and ambiguous-artifact preservation prevent silent reuse, but filesystem-wide corruption and physical preservation evidence remain |
+| F5 | Sections 4, 5, 8, 12 | Partial/unverified; reservations, Start gating, and ambiguous-artifact preservation prevent silent reuse, but observed post-panic FATFS corruption and physical preservation evidence remain |
 | F6 | Sections 8, 12 | Implemented/unverified; ring/storage failure closes admission, preserves earlier finalized audio and buffered ownership, avoids unfinished enqueue/destructive abort, and surfaces `Storage error`; physical behavior is unverified |
-| F7 | Sections 8, 11, 12 | Partial/unverified; 5,210,464-byte usable-space budget is defined below the 7 MiB raw partition, but boot usable-space proof and K8 remain |
+| F7 | Sections 8, 11, 12 | Partial/unverified; 5,210,464-byte usable-space budget is defined below the 7 MiB raw partition, but FATFS boot usable-space proof and K8 remain |
 | F8 | Sections 3, 4, 8 | Exact mutex-protected PSRAM publication boundary, writer drain, and discard-only continuous I2S are implemented; physical timing and UI progression remain unverified/partial |
 | G1, G2 | Sections 3, 12 | Implemented Start/Stop only; playback absent |
 | G3, G5, G6, G7 | Sections 3, 11, 12 | Required uploading/finalizing/Complete lifecycle and orthogonal Upload-error behavior are decision-complete; UI implementation and physical evidence are missing |
@@ -859,9 +1004,9 @@ requirements.
 | I4 | Sections 6, 10, 11 | Implemented demo-token boundary with fail-closed receiver tests |
 | I5, I6 | Sections 3, 4, 8 | Exact Stop/publication boundary, coordinated drain, discard behavior, and awake Recording indicator are implemented; physical behavior unverified |
 | I7, I8 | Sections 7, 10 | Implemented raw-audio/manual-retention demo boundary |
-| J1, J2, J3, J5 | Sections 1, 9, 13 | Fixed scope constraints; the exact PSRAM ring is the targeted core-loop correction, with no broader battery, Bluetooth, memory, or power optimization |
-| J4 | Sections 5, 11 | Unverified; bounded diagnostic timing is implemented, but the physical board and a short timing rerun are mandatory |
-| K1, K2, K3, K4 | Section 11 | Objective duration, terminal-set, summed-duration, and every-boundary listening procedures are defined; primary-run evidence is unverified |
-| K5, K6, K7 | Sections 5, 8, 11 | Objective live-upload and lifecycle-event count/timing procedures plus aggregate attempt/cleanup diagnostics are defined; physical evidence is unverified |
+| J1, J2, J3, J5 | Sections 1, 5, 9, 13 | Fixed scope constraints; measured storage and uploader stack failures justify only the exact PSRAM ring and one-scratch uploader corrections, with no broader battery, Bluetooth, memory, or power optimization |
+| J4 | Sections 5, 11 | Partial/unverified; the authoritative SPIFFS run supplied board diagnostics, but the current FATFS backend needs physical capture/upload evidence |
+| K1, K2, K3, K4 | Section 11 | The authoritative SPIFFS run passed objective K1-K3; K4 was not established, and the current FATFS backend remains unverified |
+| K5, K6, K7 | Sections 5, 8, 11 | The authoritative SPIFFS run passed K5 but failed K6 and K7; the first FATFS run failed K5 and did not establish K6/K7 before its panic, so a fresh FATFS run must re-evaluate all three |
 | K8 | Sections 5, 8, 11, 12 | Separate 60-second outage/catch-up procedure plus usable-space precondition are defined; physical evidence is unverified |
 | K9 | Sections 3, 11, 12 | Wake path exists and a 200 ms count/state verification procedure is defined; physical evidence is unverified |

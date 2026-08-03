@@ -55,6 +55,8 @@ This specification is for firmware, receiver, test, and review work on the demo.
 - Wi-Fi station connection to one preconfigured network.
 - 16 kHz, 16-bit, two-channel PCM capture as the initial format.
 - Uncompressed WAV segmentation, sequential HTTP POST upload, retry, and acknowledgment-driven deletion.
+- One wear-levelled FATFS volume on the existing internal-flash `storage`
+  partition as the device storage backend.
 - A minimal FastAPI receiver that validates and stores segments and metadata.
 - Physical-board verification of continuous capture, upload concurrency, retry, display sleep, and wake.
 
@@ -159,6 +161,15 @@ Every row in this section is normative.
 At the initial format, the device produces approximately 640 KB per 10 seconds, so normal sustained upload throughput must exceed roughly 64 KB/s before protocol overhead.
 
 ### 6.6 Storage and failures
+
+F1-F7 use one ESP-IDF FATFS volume over wear levelling on the existing
+internal-flash `storage` partition. This backend replaces SPIFFS; no second
+device storage backend is added. The existing WAV, metadata-sidecar, ordering,
+checksum, retry, retention, acknowledgment-driven deletion, reboot-recovery,
+and Start-gating contracts remain unchanged. Mount failure must fail visibly
+without automatic formatting. Initial provisioning or deliberate reset is a
+separately authorized destructive operator action, and ordinary `idf.py flash`
+must never overwrite the storage partition.
 
 | ID | Requirement |
 | --- | --- |
@@ -301,6 +312,7 @@ declared complete.
 | Upload concurrency | One uploader worker |
 | Receiver | One minimal FastAPI service and local artifact storage |
 | Network | One preconfigured Wi-Fi network in STA/client mode |
+| Device storage | One wear-levelled FATFS volume on the internal-flash `storage` partition |
 | Offline promise | At least 60 continuous seconds while recording |
 | Development security | Same-LAN HTTP plus a simple demo collection token |
 | Power | USB power is acceptable |

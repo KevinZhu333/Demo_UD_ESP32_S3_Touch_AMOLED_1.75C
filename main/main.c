@@ -10,7 +10,8 @@
 #include "esp_system.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
-#include "esp_spiffs.h"
+#include "esp_vfs_fat.h"
+#include "wear_levelling.h"
 #include "bsp/esp-bsp.h"
 #include "bsp/display.h"
 #include "bsp_board_extra.h"
@@ -74,6 +75,7 @@ static bool pending_status_available = false;
 static char pending_status_message[STATUS_MESSAGE_LEN];
 static char startup_error_message[STARTUP_ERROR_MESSAGE_LEN] = "Storage/audio startup failed";
 static bool startup_error_screen_event_registered = false;
+static wl_handle_t storage_wl_handle = WL_INVALID_HANDLE;
 static const TickType_t display_auto_off_delay_ticks = pdMS_TO_TICKS(DISPLAY_AUTO_OFF_DELAY_MS);
 static const TickType_t recording_wake_double_tap_window_ticks = pdMS_TO_TICKS(RECORDING_WAKE_DOUBLE_TAP_WINDOW_MS);
 static const TickType_t recording_wake_max_tap_ticks = pdMS_TO_TICKS(RECORDING_WAKE_MAX_TAP_MS);
@@ -489,35 +491,37 @@ static void display_auto_off_maybe_sleep(void)
 
 static esp_err_t startup_storage_audio_init(void)
 {
-    ESP_LOGI(TAG, "Mounting SPIFFS");
-    esp_vfs_spiffs_conf_t spiffs_conf = {
-        .base_path = CONFIG_BSP_SPIFFS_MOUNT_POINT,
-        .partition_label = CONFIG_BSP_SPIFFS_PARTITION_LABEL,
-        .max_files = CONFIG_BSP_SPIFFS_MAX_FILES,
+    ESP_LOGI(TAG, "Mounting wear-levelled FATFS");
+    const esp_vfs_fat_mount_config_t fatfs_conf = {
+        .max_files = CONFIG_STORAGE_MAX_FILES,
         .format_if_mount_failed = false,
+        .allocation_unit_size = CONFIG_WL_SECTOR_SIZE,
+        .use_one_fat = false,
     };
 
-    esp_err_t ret = esp_vfs_spiffs_register(&spiffs_conf);
-    if (ret == ESP_ERR_INVALID_STATE)
-    {
-        ESP_LOGW(TAG, "SPIFFS already mounted, continuing startup");
-        ret = ESP_OK;
-    }
+    esp_err_t ret = esp_vfs_fat_spiflash_mount_rw_wl(
+        CONFIG_STORAGE_MOUNT_POINT,
+        CONFIG_STORAGE_PARTITION_LABEL,
+        &fatfs_conf,
+        &storage_wl_handle);
     if (ret != ESP_OK)
     {
-        set_startup_error_message("SPIFFS mount", ret);
+        set_startup_error_message("FATFS mount", ret);
         return ret;
     }
 
-    size_t spiffs_total = 0;
-    size_t spiffs_used = 0;
-    ret = esp_spiffs_info(spiffs_conf.partition_label, &spiffs_total, &spiffs_used);
+    uint64_t fatfs_total = 0;
+    uint64_t fatfs_free = 0;
+    ret = esp_vfs_fat_info(CONFIG_STORAGE_MOUNT_POINT, &fatfs_total, &fatfs_free);
     if (ret != ESP_OK)
     {
-        set_startup_error_message("SPIFFS info", ret);
+        set_startup_error_message("FATFS info", ret);
         return ret;
     }
-    ESP_LOGI(TAG, "SPIFFS mounted: total=%zu, used=%zu", spiffs_total, spiffs_used);
+    ESP_LOGI(TAG,
+             "FATFS mounted: total=%" PRIu64 ", free=%" PRIu64,
+             fatfs_total,
+             fatfs_free);
 
     ESP_LOGI(TAG, "Initializing audio codec");
     ret = bsp_extra_codec_init();
@@ -994,7 +998,7 @@ void app_main(void)
         ret = startup_storage_audio_init();
         if (ret == ESP_OK)
         {
-            app_heap_diag_log("after SPIFFS/audio init");
+            app_heap_diag_log("after FATFS/audio init");
         }
     }
     if (ret == ESP_OK)

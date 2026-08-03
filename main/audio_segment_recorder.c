@@ -13,8 +13,8 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
-#include "esp_spiffs.h"
 #include "esp_timer.h"
+#include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -25,18 +25,18 @@
 
 #define TAG "audio_segments"
 
-#define SEGMENT_STORAGE_ROOT CONFIG_BSP_SPIFFS_MOUNT_POINT
+#define SEGMENT_STORAGE_ROOT CONFIG_STORAGE_MOUNT_POINT
 #define SEGMENT_PATH_LEN 160
 #define SEGMENT_NAME_PREFIX "segment_"
 #define SEGMENT_INDEX_DIGITS 6
 #define SEGMENT_WAV_SUFFIX ".wav"
 #define SEGMENT_META_SUFFIX ".meta.json"
 #define SEGMENT_TMP_SUFFIX ".tmp"
-#define SEGMENT_LONGEST_SPIFFS_NAME_LEN \
-    (1 + (sizeof(SEGMENT_NAME_PREFIX) - 1) + SEGMENT_INDEX_DIGITS + \
+#define SEGMENT_LONGEST_FILENAME_LEN \
+    ((sizeof(SEGMENT_NAME_PREFIX) - 1) + SEGMENT_INDEX_DIGITS + \
      (sizeof(SEGMENT_META_SUFFIX) - 1) + (sizeof(SEGMENT_TMP_SUFFIX) - 1))
-_Static_assert(SEGMENT_LONGEST_SPIFFS_NAME_LEN <= CONFIG_SPIFFS_OBJ_NAME_LEN - 1,
-               "Segment SPIFFS filenames exceed CONFIG_SPIFFS_OBJ_NAME_LEN");
+_Static_assert(SEGMENT_LONGEST_FILENAME_LEN <= CONFIG_FATFS_MAX_LFN,
+               "Segment filenames exceed CONFIG_FATFS_MAX_LFN");
 #define SEGMENT_UPLOAD_QUEUE_LEN 8
 #define SEGMENT_UPLOAD_TASK_STACK_SIZE 8192
 #define SEGMENT_UPLOAD_TASK_PRIORITY 3
@@ -45,9 +45,16 @@ _Static_assert(SEGMENT_LONGEST_SPIFFS_NAME_LEN <= CONFIG_SPIFFS_OBJ_NAME_LEN - 1
 #define SEGMENT_UPLOAD_HTTP_TIMEOUT_MS 30000
 #define SEGMENT_UPLOAD_CHUNK_BYTES 2048
 #define SEGMENT_ACK_MAX_BYTES 2048
+_Static_assert(SEGMENT_ACK_MAX_BYTES <= SEGMENT_UPLOAD_CHUNK_BYTES,
+               "Segment ACK must fit the uploader scratch buffer");
 #define PCM_RING_SLOT_BYTES 4096
 #define PCM_RING_SLOT_COUNT 1024
 #define PCM_RING_BYTES (PCM_RING_SLOT_BYTES * PCM_RING_SLOT_COUNT)
+#define SEGMENT_WRITER_MAX_BATCH_SLOTS 8
+#define SEGMENT_WRITER_MAX_BATCH_BYTES \
+    (PCM_RING_SLOT_BYTES * SEGMENT_WRITER_MAX_BATCH_SLOTS)
+_Static_assert(SEGMENT_WRITER_MAX_BATCH_BYTES == 32768,
+               "Segment writer batch must remain 32 KiB");
 #define SEGMENT_WRITER_TASK_STACK_SIZE 8192
 #define SEGMENT_WRITER_TASK_PRIORITY 5
 #define WAV_HEADER_SIZE 44
@@ -106,6 +113,7 @@ typedef struct {
     uint64_t response_ack_read_us;
     uint64_t ack_cleanup_total_us;
     uint32_t ack_cleanup_attempts;
+    uint32_t uploader_task_min_free_stack_bytes;
     uint64_t total_attempt_us;
 } uploader_attempt_timing_t;
 
@@ -341,19 +349,36 @@ static esp_err_t ensure_segment_storage(void)
     return ESP_OK;
 }
 
-static bool storage_can_accept(size_t next_write_len)
+static esp_err_t storage_can_accept(size_t next_write_len, bool *can_accept)
 {
-    size_t total = 0;
-    size_t used = 0;
-    esp_err_t ret = esp_spiffs_info(CONFIG_BSP_SPIFFS_PARTITION_LABEL, &total, &used);
+    if (can_accept == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *can_accept = false;
+
+    uint64_t total = 0;
+    uint64_t free_now = 0;
+    esp_err_t ret = esp_vfs_fat_info(SEGMENT_STORAGE_ROOT, &total, &free_now);
     if (ret != ESP_OK)
     {
-        ESP_LOGE(TAG, "SPIFFS info query failed: %s", esp_err_to_name(ret));
-        return false;
+        ESP_LOGE(TAG, "FATFS info query failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    if (free_now > total)
+    {
+        ESP_LOGE(TAG,
+                 "FATFS capacity query returned invalid values: total=%" PRIu64
+                 " free=%" PRIu64,
+                 total,
+                 free_now);
+        return ESP_FAIL;
     }
 
-    size_t free_now = total > used ? total - used : 0;
-    return free_now >= next_write_len && free_now - next_write_len >= SEGMENT_STORAGE_RESERVE_BYTES;
+    *can_accept =
+        free_now >= SEGMENT_STORAGE_RESERVE_BYTES &&
+        (uint64_t)next_write_len <= free_now - SEGMENT_STORAGE_RESERVE_BYTES;
+    return ESP_OK;
 }
 
 static void make_run_id(char *dest, size_t dest_len)
@@ -395,6 +420,21 @@ static uint64_t recorder_elapsed_us(int64_t start_us)
 {
     int64_t end_us = esp_timer_get_time();
     return start_us >= 0 && end_us >= start_us ? (uint64_t)(end_us - start_us) : 0;
+}
+
+static void sample_uploader_stack_min(uploader_attempt_timing_t *timing)
+{
+    if (timing == NULL)
+    {
+        return;
+    }
+
+    /* ESP-IDF reports this target's task stack high-water mark in bytes. */
+    uint32_t min_free_bytes = (uint32_t)uxTaskGetStackHighWaterMark(NULL);
+    if (min_free_bytes < timing->uploader_task_min_free_stack_bytes)
+    {
+        timing->uploader_task_min_free_stack_bytes = min_free_bytes;
+    }
 }
 
 static void timing_accumulate(uint64_t *total_us, uint64_t *max_us, uint64_t elapsed_us)
@@ -460,7 +500,7 @@ static void emit_uploader_timing(const upload_segment_t *segment,
     }
 
     ESP_LOGI(TAG,
-             "diagnostic_event=uploader_attempt_timing event_monotonic_ms=%" PRIu64 " run_id=%s segment_index=%" PRIu32 " retry_number=%" PRIu32 " filesystem_scan_performed=%s filesystem_scan_us=%" PRIu64 " reservation_validation_us=%" PRIu64 " sha256_us=%" PRIu64 " http_open_header_us=%" PRIu64 " wav_fread_total_us=%" PRIu64 " socket_write_total_us=%" PRIu64 " response_ack_read_us=%" PRIu64 " ack_cleanup_total_us=%" PRIu64 " ack_cleanup_attempts=%" PRIu32 " total_attempt_us=%" PRIu64 " result=%s",
+             "diagnostic_event=uploader_attempt_timing event_monotonic_ms=%" PRIu64 " run_id=%s segment_index=%" PRIu32 " retry_number=%" PRIu32 " filesystem_scan_performed=%s filesystem_scan_us=%" PRIu64 " reservation_validation_us=%" PRIu64 " sha256_us=%" PRIu64 " http_open_header_us=%" PRIu64 " wav_fread_total_us=%" PRIu64 " socket_write_total_us=%" PRIu64 " response_ack_read_us=%" PRIu64 " ack_cleanup_total_us=%" PRIu64 " ack_cleanup_attempts=%" PRIu32 " uploader_task_min_free_stack_bytes=%" PRIu32 " total_attempt_us=%" PRIu64 " result=%s",
              recorder_monotonic_ms(),
              segment->run_id[0] != '\0' ? segment->run_id : "unknown",
              segment->segment_index,
@@ -475,6 +515,7 @@ static void emit_uploader_timing(const upload_segment_t *segment,
              timing->response_ack_read_us,
              timing->ack_cleanup_total_us,
              timing->ack_cleanup_attempts,
+             timing->uploader_task_min_free_stack_bytes,
              timing->total_attempt_us,
              esp_err_to_name(result));
 }
@@ -1275,11 +1316,17 @@ static void close_unfinished_active_segment(void)
     }
 }
 
-static esp_err_t write_ring_slot_to_active_segment(
-    const uint8_t *slot,
+static esp_err_t write_ring_batch_to_active_segment(
+    const uint8_t *batch,
+    uint32_t requested_slots,
+    uint32_t *written_slots,
     writer_segment_timing_t *completed_timing)
 {
-    if (slot == NULL || completed_timing == NULL)
+    if (batch == NULL ||
+        requested_slots == 0 ||
+        requested_slots > SEGMENT_WRITER_MAX_BATCH_SLOTS ||
+        written_slots == NULL ||
+        completed_timing == NULL)
     {
         return ESP_ERR_INVALID_ARG;
     }
@@ -1288,13 +1335,23 @@ static esp_err_t write_ring_slot_to_active_segment(
         return ESP_ERR_INVALID_STATE;
     }
 
-    active_writer_timing.slot_count++;
+    *written_slots = 0;
+    uint32_t batch_slots = requested_slots;
+    size_t batch_bytes = (size_t)batch_slots * PCM_RING_SLOT_BYTES;
     int64_t timing_start_us = esp_timer_get_time();
-    bool can_accept = storage_can_accept(PCM_RING_SLOT_BYTES);
+    bool can_accept = false;
+    esp_err_t capacity_ret = storage_can_accept(batch_bytes, &can_accept);
+    if (capacity_ret == ESP_OK && !can_accept && batch_slots > 1)
+    {
+        batch_slots = 1;
+        batch_bytes = PCM_RING_SLOT_BYTES;
+        capacity_ret = storage_can_accept(batch_bytes, &can_accept);
+    }
     timing_accumulate(&active_writer_timing.storage_can_accept_total_us,
                       &active_writer_timing.storage_can_accept_max_us,
                       recorder_elapsed_us(timing_start_us));
-    if (!can_accept)
+    active_writer_timing.slot_count += batch_slots;
+    if (capacity_ret != ESP_OK || !can_accept)
     {
         segment_lock();
         recorder_stats.storage_overflow_count++;
@@ -1304,18 +1361,28 @@ static esp_err_t write_ring_slot_to_active_segment(
     }
 
     timing_start_us = esp_timer_get_time();
-    size_t written = fwrite(slot, 1, PCM_RING_SLOT_BYTES, active_segment.fp);
+    errno = 0;
+    size_t written = fwrite(batch, 1, batch_bytes, active_segment.fp);
+    int saved_errno = errno;
+    int stream_error = ferror(active_segment.fp);
     timing_accumulate(&active_writer_timing.fwrite_total_us,
                       &active_writer_timing.fwrite_max_us,
                       recorder_elapsed_us(timing_start_us));
-    if (written != PCM_RING_SLOT_BYTES)
+    if (written != batch_bytes)
     {
+        ESP_LOGE(TAG,
+                 "Segment fwrite failed requested_bytes=%zu returned_bytes=%zu ferror=%d errno=%d",
+                 batch_bytes,
+                 written,
+                 stream_error,
+                 saved_errno);
         segment_lock();
         recorder_stats.local_gap_count++;
         segment_unlock();
         return ESP_FAIL;
     }
-    active_segment.data_bytes += PCM_RING_SLOT_BYTES;
+    active_segment.data_bytes += (uint32_t)batch_bytes;
+    *written_slots = batch_slots;
 
     uint32_t target_bytes = (uint32_t)CONFIG_AUDIO_SEGMENT_SECONDS * BYTES_PER_SECOND;
     return active_segment.data_bytes >= target_bytes
@@ -1348,13 +1415,37 @@ static void segment_writer_task(void *pvParameters)
 
         while (1)
         {
-            const uint8_t *slot = NULL;
+            const uint8_t *batch = NULL;
+            uint32_t batch_slots = 0;
             bool finalize = false;
 
             segment_lock();
             if (ring_count > 0 && active_segment.fp != NULL)
             {
-                slot = pcm_ring + ((size_t)ring_tail * PCM_RING_SLOT_BYTES);
+                uint32_t target_bytes =
+                    (uint32_t)CONFIG_AUDIO_SEGMENT_SECONDS * BYTES_PER_SECOND;
+                uint32_t remaining_bytes =
+                    active_segment.data_bytes < target_bytes
+                        ? target_bytes - active_segment.data_bytes
+                        : 0;
+                uint32_t segment_remaining_slots =
+                    (remaining_bytes + PCM_RING_SLOT_BYTES - 1) / PCM_RING_SLOT_BYTES;
+                uint32_t contiguous_slots = PCM_RING_SLOT_COUNT - ring_tail;
+                uint32_t batch_limit = SEGMENT_WRITER_MAX_BATCH_SLOTS;
+                if (batch_limit > segment_remaining_slots)
+                {
+                    batch_limit = segment_remaining_slots;
+                }
+                if (batch_limit > contiguous_slots)
+                {
+                    batch_limit = contiguous_slots;
+                }
+
+                if (batch_limit > 0 && (!accepting || ring_count >= batch_limit))
+                {
+                    batch_slots = ring_count < batch_limit ? ring_count : batch_limit;
+                    batch = pcm_ring + ((size_t)ring_tail * PCM_RING_SLOT_BYTES);
+                }
             }
             else if (ring_count == 0 && !accepting && active_segment.fp != NULL)
             {
@@ -1362,11 +1453,15 @@ static void segment_writer_task(void *pvParameters)
             }
             segment_unlock();
 
-            if (slot != NULL)
+            if (batch != NULL)
             {
                 writer_segment_timing_t completed_timing = {0};
-                esp_err_t ret =
-                    write_ring_slot_to_active_segment(slot, &completed_timing);
+                uint32_t written_slots = 0;
+                esp_err_t ret = write_ring_batch_to_active_segment(
+                    batch,
+                    batch_slots,
+                    &written_slots,
+                    &completed_timing);
                 writer_segment_timing_t *sampled_timing =
                     completed_timing.segment_index != 0
                         ? &completed_timing
@@ -1379,8 +1474,8 @@ static void segment_writer_task(void *pvParameters)
                 }
                 if (ret == ESP_OK)
                 {
-                    ring_tail = (ring_tail + 1) % PCM_RING_SLOT_COUNT;
-                    ring_count--;
+                    ring_tail = (ring_tail + written_slots) % PCM_RING_SLOT_COUNT;
+                    ring_count -= written_slots;
                 }
                 segment_unlock();
 
@@ -1441,8 +1536,17 @@ static void segment_writer_task(void *pvParameters)
     }
 }
 
-static esp_err_t sha256_file(const char *path, char hex[65], size_t *file_size)
+static esp_err_t sha256_file(const char *path,
+                             uint8_t *scratch,
+                             size_t scratch_len,
+                             char hex[65],
+                             size_t *file_size)
 {
+    if (path == NULL || scratch == NULL || scratch_len == 0 || hex == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
     FILE *fp = fopen(path, "rb");
     if (fp == NULL)
     {
@@ -1464,14 +1568,13 @@ static esp_err_t sha256_file(const char *path, char hex[65], size_t *file_size)
         return ESP_FAIL;
     }
 
-    uint8_t buffer[SEGMENT_UPLOAD_CHUNK_BYTES];
     size_t total = 0;
     while (1)
     {
-        size_t read_len = fread(buffer, 1, sizeof(buffer), fp);
+        size_t read_len = fread(scratch, 1, scratch_len, fp);
         if (read_len > 0)
         {
-            status = psa_hash_update(&operation, buffer, read_len);
+            status = psa_hash_update(&operation, scratch, read_len);
             if (status != PSA_SUCCESS)
             {
                 fclose(fp);
@@ -1480,7 +1583,7 @@ static esp_err_t sha256_file(const char *path, char hex[65], size_t *file_size)
             }
             total += read_len;
         }
-        if (read_len < sizeof(buffer))
+        if (read_len < scratch_len)
         {
             if (ferror(fp))
             {
@@ -1589,6 +1692,8 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
     }
     refresh_segment_counters(segment);
 
+    uint8_t scratch[SEGMENT_UPLOAD_CHUNK_BYTES];
+
     esp_err_t ret = wifi_manager_wait_connected(pdMS_TO_TICKS(SEGMENT_UPLOAD_WIFI_WAIT_MS));
     if (ret != ESP_OK)
     {
@@ -1598,8 +1703,13 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
     char sha256_hex[65] = {0};
     size_t file_size = 0;
     int64_t timing_start_us = esp_timer_get_time();
-    ret = sha256_file(segment->path, sha256_hex, &file_size);
+    ret = sha256_file(segment->path,
+                      scratch,
+                      sizeof(scratch),
+                      sha256_hex,
+                      &file_size);
     timing->sha256_us = recorder_elapsed_us(timing_start_us);
+    sample_uploader_stack_min(timing);
     if (ret != ESP_OK)
     {
         return ret;
@@ -1641,14 +1751,14 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
 
     ret = esp_http_client_open(client, (int)file_size);
     timing->http_open_header_us = recorder_elapsed_us(timing_start_us);
+    sample_uploader_stack_min(timing);
     if (ret == ESP_OK)
     {
-        uint8_t buffer[SEGMENT_UPLOAD_CHUNK_BYTES];
         size_t total_written = 0;
         while (total_written < file_size)
         {
             timing_start_us = esp_timer_get_time();
-            size_t read_len = fread(buffer, 1, sizeof(buffer), fp);
+            size_t read_len = fread(scratch, 1, sizeof(scratch), fp);
             timing->wav_fread_total_us += recorder_elapsed_us(timing_start_us);
             if (read_len == 0)
             {
@@ -1656,7 +1766,7 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
                 break;
             }
             timing_start_us = esp_timer_get_time();
-            int written = esp_http_client_write(client, (const char *)buffer, read_len);
+            int written = esp_http_client_write(client, (const char *)scratch, read_len);
             timing->socket_write_total_us += recorder_elapsed_us(timing_start_us);
             if (written < 0 || (size_t)written != read_len)
             {
@@ -1665,6 +1775,7 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
             }
             total_written += read_len;
         }
+        sample_uploader_stack_min(timing);
 
         if (ret == ESP_OK)
         {
@@ -1683,8 +1794,10 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
             }
             else
             {
-                char response[SEGMENT_ACK_MAX_BYTES] = {0};
-                int response_len = esp_http_client_read_response(client, response, sizeof(response) - 1);
+                memset(scratch, 0, sizeof(scratch));
+                int response_len = esp_http_client_read_response(client,
+                                                                 (char *)scratch,
+                                                                 SEGMENT_ACK_MAX_BYTES - 1);
                 if (response_len <= 0)
                 {
                     ESP_LOGW(TAG,
@@ -1695,8 +1808,8 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
                 }
                 else
                 {
-                    response[response_len] = '\0';
-                    if (!ack_matches_upload(response, segment, sha256_hex))
+                    scratch[response_len] = '\0';
+                    if (!ack_matches_upload((const char *)scratch, segment, sha256_hex))
                     {
                         ESP_LOGW(TAG,
                                  "Segment upload ACK mismatch run_id=%s segment_index=%" PRIu32,
@@ -1707,6 +1820,7 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
                 }
             }
             timing->response_ack_read_us = recorder_elapsed_us(timing_start_us);
+            sample_uploader_stack_min(timing);
         }
     }
 
@@ -1915,11 +2029,14 @@ static void upload_segment_until_acked(upload_segment_t *segment,
         uploader_attempt_timing_t timing = {
             .filesystem_scan_performed = filesystem_scan_performed,
             .filesystem_scan_us = filesystem_scan_us,
+            .uploader_task_min_free_stack_bytes = UINT32_MAX,
         };
+        sample_uploader_stack_min(&timing);
         int64_t attempt_start_us = esp_timer_get_time();
         int64_t stage_start_us = esp_timer_get_time();
         esp_err_t reserve_ret = reserve_segment_for_upload(segment);
         timing.reservation_validation_us = recorder_elapsed_us(stage_start_us);
+        sample_uploader_stack_min(&timing);
         if (reserve_ret != ESP_OK)
         {
             timing.total_attempt_us =
@@ -1986,6 +2103,7 @@ static void upload_segment_until_acked(upload_segment_t *segment,
                          segment->segment_index);
                 vTaskDelay(pdMS_TO_TICKS(SEGMENT_UPLOAD_RETRY_DELAY_MS));
             }
+            sample_uploader_stack_min(&timing);
             timing.total_attempt_us =
                 timing.filesystem_scan_us + recorder_elapsed_us(attempt_start_us);
             emit_uploader_timing(segment, &timing, retry_number, ESP_OK);
@@ -1993,6 +2111,7 @@ static void upload_segment_until_acked(upload_segment_t *segment,
         }
 
         release_upload_reservation(segment);
+        sample_uploader_stack_min(&timing);
         timing.total_attempt_us =
             timing.filesystem_scan_us + recorder_elapsed_us(attempt_start_us);
         emit_uploader_timing(segment, &timing, retry_number, ret);
@@ -2153,9 +2272,12 @@ esp_err_t audio_segment_recorder_start(void)
         return ret;
     }
 
-    if (!storage_can_accept(WAV_HEADER_SIZE + SEGMENT_UPLOAD_CHUNK_BYTES))
+    bool can_accept = false;
+    if (storage_can_accept(WAV_HEADER_SIZE + SEGMENT_UPLOAD_CHUNK_BYTES,
+                           &can_accept) != ESP_OK ||
+        !can_accept)
     {
-        ESP_LOGE(TAG, "Not enough SPIFFS space to start segmented recording");
+        ESP_LOGE(TAG, "Not enough FATFS space to start segmented recording");
         return ESP_ERR_NO_MEM;
     }
 

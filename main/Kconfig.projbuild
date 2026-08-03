@@ -43,4 +43,25 @@ menu "Project Runtime Configuration"
             Duration of each closed WAV segment before it is queued for upload.
             At 16 kHz stereo PCM16, 10 seconds is about 640 KB before headers.
 
+    config STORAGE_MOUNT_POINT
+        string "Segment storage mount point"
+        default "/storage"
+        help
+            VFS mount point for the single wear-levelled FATFS segment volume.
+
+    config STORAGE_PARTITION_LABEL
+        string "Segment storage partition label"
+        default "storage"
+        help
+            Partition-table label for the wear-levelled FATFS segment volume.
+
+    config STORAGE_MAX_FILES
+        int "Maximum open segment-storage files"
+        default 8
+        range 4 16
+        help
+            Supports the active WAV writer, sequential uploader, directory
+            scan, and metadata commit or validation operations that can
+            coexist.
+
 endmenu

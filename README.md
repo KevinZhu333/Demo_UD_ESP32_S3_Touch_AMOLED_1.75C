@@ -39,8 +39,9 @@ idf.py build
 
 ### Storage provisioning
 
-A new or deliberately erased board needs an empty SPIFFS filesystem before the
-firmware can start. Provision it explicitly with:
+A new board, a board using the superseded SPIFFS format, or a deliberately
+reset board needs an empty wear-levelled FATFS filesystem before the firmware
+can start. Provision it explicitly with:
 
 ```bash
 idf.py storage-flash
