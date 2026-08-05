@@ -44,6 +44,7 @@ _Static_assert(SEGMENT_LONGEST_FILENAME_LEN <= CONFIG_FATFS_MAX_LFN,
 #define SEGMENT_UPLOAD_WIFI_WAIT_MS 15000
 #define SEGMENT_UPLOAD_HTTP_TIMEOUT_MS 30000
 #define SEGMENT_UPLOAD_IO_BUFFER_BYTES (16 * 1024)
+#define SEGMENT_UPLOAD_SOCKET_WRITE_OVER_1S_US 1000000ULL
 #define SEGMENT_ACK_MAX_BYTES 2048
 #define SEGMENT_STORAGE_START_PROBE_BYTES 2048
 _Static_assert(SEGMENT_ACK_MAX_BYTES <= SEGMENT_UPLOAD_IO_BUFFER_BYTES,
@@ -116,6 +117,13 @@ typedef struct {
     uint32_t ack_cleanup_attempts;
     uint32_t uploader_task_min_free_stack_bytes;
     uint64_t total_attempt_us;
+    uint32_t socket_write_call_count;
+    uint64_t socket_write_completed_bytes;
+    uint64_t socket_write_max_us;
+    uint32_t socket_write_over_1s_count;
+    uint32_t socket_write_failed_call_ordinal;
+    int32_t socket_write_last_return;
+    int32_t socket_write_errno;
 } uploader_attempt_timing_t;
 
 /* When both are needed, take storage_mutex before segment_mutex. */
@@ -585,7 +593,7 @@ static void emit_uploader_timing(const upload_segment_t *segment,
     }
 
     ESP_LOGI(TAG,
-             "diagnostic_event=uploader_attempt_timing event_monotonic_ms=%" PRIu64 " run_id=%s segment_index=%" PRIu32 " retry_number=%" PRIu32 " filesystem_scan_performed=%s filesystem_scan_us=%" PRIu64 " reservation_validation_us=%" PRIu64 " sha256_us=%" PRIu64 " http_open_header_us=%" PRIu64 " wav_fread_total_us=%" PRIu64 " socket_write_total_us=%" PRIu64 " response_ack_read_us=%" PRIu64 " ack_cleanup_total_us=%" PRIu64 " ack_cleanup_attempts=%" PRIu32 " uploader_task_min_free_stack_bytes=%" PRIu32 " total_attempt_us=%" PRIu64 " result=%s",
+             "diagnostic_event=uploader_attempt_timing event_monotonic_ms=%" PRIu64 " run_id=%s segment_index=%" PRIu32 " retry_number=%" PRIu32 " filesystem_scan_performed=%s filesystem_scan_us=%" PRIu64 " reservation_validation_us=%" PRIu64 " sha256_us=%" PRIu64 " http_open_header_us=%" PRIu64 " wav_fread_total_us=%" PRIu64 " socket_write_total_us=%" PRIu64 " response_ack_read_us=%" PRIu64 " ack_cleanup_total_us=%" PRIu64 " ack_cleanup_attempts=%" PRIu32 " uploader_task_min_free_stack_bytes=%" PRIu32 " total_attempt_us=%" PRIu64 " result=%s socket_write_call_count=%" PRIu32 " socket_write_completed_bytes=%" PRIu64 " socket_write_max_us=%" PRIu64 " socket_write_over_1s_count=%" PRIu32 " socket_write_failed_call_ordinal=%" PRIu32 " socket_write_last_return=%" PRId32 " socket_write_errno=%" PRId32,
              recorder_monotonic_ms(),
              segment->run_id[0] != '\0' ? segment->run_id : "unknown",
              segment->segment_index,
@@ -602,7 +610,14 @@ static void emit_uploader_timing(const upload_segment_t *segment,
              timing->ack_cleanup_attempts,
              timing->uploader_task_min_free_stack_bytes,
              timing->total_attempt_us,
-             esp_err_to_name(result));
+             esp_err_to_name(result),
+             timing->socket_write_call_count,
+             timing->socket_write_completed_bytes,
+             timing->socket_write_max_us,
+             timing->socket_write_over_1s_count,
+             timing->socket_write_failed_call_ordinal,
+             timing->socket_write_last_return,
+             timing->socket_write_errno);
 }
 
 static void segment_wav_path(char *dest, size_t dest_len, uint32_t segment_index)
@@ -1911,14 +1926,31 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
                 ret = ESP_FAIL;
                 break;
             }
+            errno = 0;
             timing_start_us = esp_timer_get_time();
             int written = esp_http_client_write(client, (const char *)scratch, read_len);
-            timing->socket_write_total_us += recorder_elapsed_us(timing_start_us);
+            int write_errno = written < 0 ? errno : 0;
+            uint64_t write_elapsed_us = recorder_elapsed_us(timing_start_us);
+            timing->socket_write_total_us += write_elapsed_us;
+            timing->socket_write_call_count++;
+            timing->socket_write_last_return = written;
+            timing->socket_write_errno = write_errno;
+            if (write_elapsed_us > timing->socket_write_max_us)
+            {
+                timing->socket_write_max_us = write_elapsed_us;
+            }
+            if (write_elapsed_us > SEGMENT_UPLOAD_SOCKET_WRITE_OVER_1S_US)
+            {
+                timing->socket_write_over_1s_count++;
+            }
             if (written < 0 || (size_t)written != read_len)
             {
+                timing->socket_write_failed_call_ordinal =
+                    timing->socket_write_call_count;
                 ret = ESP_FAIL;
                 break;
             }
+            timing->socket_write_completed_bytes += read_len;
             total_written += read_len;
         }
         sample_uploader_stack_min(timing);
