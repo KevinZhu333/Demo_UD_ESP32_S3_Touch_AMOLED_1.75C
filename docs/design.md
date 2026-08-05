@@ -205,10 +205,13 @@ and mutates `wifi_label`, `segment_count_label`, `upload_error_label`, or
 use the same comparison. This introduces no second UI cache and preserves the
 single synchronized recorder snapshot, exact upload-error identity, lifecycle
 counts, button gates, display sleep, and double-tap wake. The change is
-**Implemented / Unverified**. Redundant LVGL invalidation is the leading
-source-correlated hypothesis for the current throughput regression, not an
-established root cause, and a later authorized physical run must determine
-whether B5 or E8 improves.
+**Implemented / Unverified** as a throughput remediation. The label guard was
+physically loaded in `esp32s3-dev-498737775`, which passed 0 of 9 full segments
+for E8 and left B5 Not Established. That run established neither an E8
+improvement nor a B5/E8 correction. Redundant LVGL invalidation is therefore
+not the current leading explanation, although any smaller LVGL contribution
+remains unresolved. The newer per-write aggregate fields still have no
+physical samples.
 
 The lifecycle source paths compile. The pre-label run
 `esp32s3-dev-430086770` ended automatically on storage exhaustion. The
@@ -511,7 +514,12 @@ task, queue, cache, persistent state, or per-write log. They do not control a
 branch, write size, timeout, retry, connection, ordering, cleanup, UI, or
 lifecycle decision. This checkpoint is **Implemented / Unverified**: a build
 establishes only compilation, and a later physical run is required to populate
-the fields and supply any new E8 evidence.
+the fields and supply any new E8 evidence. The available pre-commit build
+compiled the measurement-instrumented source, but its embedded project version
+remained parent identity `5d8b2df`; it therefore does not establish an
+exact-current-HEAD artifact identity for physical provenance. Before any later
+physical flash/run, artifacts must be freshly built from the then-current clean
+HEAD, with matching embedded identity and recorded ELF/BIN hashes.
 
 ### E8 strong-RF diagnostic baseline
 
@@ -865,9 +873,13 @@ durability.
 
 Historical run `esp32s3-dev-130129668` remains valid E8 evidence for its
 earlier firmware, but it does not verify commit `7c683ae` or the new
-change-sensitive label update. That update is **Implemented / Unverified**;
-redundant LVGL invalidation remains a source-correlated leading hypothesis,
-not an established root cause or an E8 fix.
+change-sensitive label update. The label guard remains **Implemented /
+Unverified** as a throughput remediation and was physically loaded in
+`esp32s3-dev-498737775`. That run passed 0 of 9 full segments for E8, B5
+remained Not Established, and the run established neither an E8 improvement
+nor a B5/E8 correction. Redundant LVGL invalidation is not the current leading
+explanation, although any smaller LVGL contribution remains unresolved. The
+new per-write aggregate fields remain without physical samples.
 
 ### Post-label UI-lifecycle rerun
 
@@ -879,9 +891,12 @@ identifies the ELF as SHA-256
 `61d73dd4f9516634dcff16310ee93e49edd46f4e6ba628e956db49da3a69f60a`
 with an exact embedded-hash match, and the application BIN as SHA-256
 `432e67dee98a53c4c5244c923d3b893b2403d48711e45964ccbcca94ec0370cc`;
-the embedded image checksum and validation hash are valid. The one ordinary
-flash wrote only `0x0`, `0x8000`, and `0x10000`. It did not write the storage
-partition at `0x810000`.
+the embedded image checksum and validation hash are valid. Sanitized provenance
+attests that exactly one top-level `idf.py flash` invocation occurred.
+Separately, the captured expanded flash log directly shows writes only at
+`0x0`, `0x8000`, and `0x10000`, and contains no write to the storage offset
+`0x810000`; that log does not independently prove the top-level invocation
+count.
 
 The sanitized serial capture includes a `USB_UART_CHIP_RESET` while the old
 firmware was still loaded before the candidate flash. The defensible reset
@@ -1087,12 +1102,12 @@ demo.
 | Brief Wi-Fi loss | Keep recording; retain and later drain closed segments. | Retry and Offline/local-recording presentation implemented; physical E4/K8 behavior remains unverified and K8 is deferred. |
 | Connected upload-work or ACK failure | Preserve WAV/metadata and retry sequentially; latch the identity-bound nonterminal UI error until its matching ACK. | Implemented from SHA/file/client/HTTP/ACK work after the Wi-Fi gate, with a 5-second retry delay; canonical metadata is not rewritten, pure offline waits do not latch the UI error, and physical G5/E9 failure testing is unverified. |
 | Upload queue full | Preserve closed data for the authoritative lowest-index filesystem scan. | Implemented; the queue is only a wake hint, the overflow counter is incremented, and the overflow event is logged. Run `esp32s3-dev-430086770` emitted three queue-full warnings; the value 2 was an intermediate recorder-error snapshot, not the terminal count. |
-| Finalized segment awaiting ACK/cleanup | Retain its WAV and complete metadata until a matching ACK; then retry acknowledgment-driven cleanup until every artifact and reservation is gone. | **Partial / Unverified (F1).** Source retention and cleanup gating exist; the latest UI-lifecycle run retained, ACKed, and cleaned all 13 finalized segments despite storage exhaustion. The failed panic-reboot run retained segment 1 by name but could not read it fully, so filesystem/power-loss durability is not established. |
-| Matching ACK | Delete the acknowledged WAV and sidecars to release storage, then release the reservation. | **Implemented (F2).** WAV-first cleanup retries without another POST if any deletion fails; the latest UI-lifecycle run physically cleaned exact indexes 1 through 13. |
+| Finalized segment awaiting ACK/cleanup | Retain its WAV and complete metadata until a matching ACK; then retry acknowledgment-driven cleanup until every artifact and reservation is gone. | **Partial / Unverified (F1).** Source retention and cleanup gating exist. Latest post-label run `esp32s3-dev-498737775` retained, ACKed, and cleaned exact indexes `1..10` through the failed attempts. Historical pre-label run `esp32s3-dev-430086770` retained, ACKed, and cleaned exact indexes `1..13` despite storage exhaustion. Wider reboot, power-loss, and filesystem durability remain unresolved. |
+| Matching ACK | Delete the acknowledged WAV and sidecars to release storage, then release the reservation. | **Implemented (F2).** WAV-first cleanup retries without another POST if any deletion fails; F2 passed in the post-label run, which cleaned exact indexes `1..10`. |
 | Reboot with closed segments | Resume from persisted metadata after Wi-Fi returns. | **Partial / Unverified.** Canonical recovery and valid temporary-sidecar promotion exist, but the panic reboot in `esp32s3-dev-225302680` left FATFS reporting zero free space and segment 1 failing full-file SHA. Filesystem-wide power-loss corruption recovery is unresolved. |
 | Power loss with active segment | Recovery is not required for this demo. | The active WAV is outside closed-segment durability, has no finalized metadata, and is never uploaded as-is. |
 | Storage reserve or PSRAM ring exhausted | Stop capture and show a visible error; never reduce quality, overwrite buffered PCM, or delete older audio. | **Implemented / Unverified (F6).** Run `esp32s3-dev-430086770` gives run-scoped physical support: FATFS reserve exhaustion halted capture visibly and all finalized audio survived through ACK cleanup. It was not clean or gap-free because B5 failed, and broader fault coverage remains unverified. |
-| Stop with pending files | End session recording at the F8 lock boundary; continue discard-only I2S draining and pending uploads; show stopped until the G7 cleanup gate passes. | Recorder boundary/upload continuation and uploading/finalizing/Complete UI progression are implemented; physical G6/G7 evidence is unverified. |
+| Stop with pending files | End session recording at the F8 lock boundary; continue discard-only I2S draining and pending uploads; show stopped until the G7 cleanup gate passes. | Recorder boundary/upload continuation and uploading/finalizing/Complete UI progression are implemented. The post-label run gives run-scoped G7 support from stopped-uploading, exact ACK/cleanup events, and the observed cleanup-gated Complete screen; this was not an independent post-run filesystem namespace inspection. G6 remains Not Established because `Stopped · finalizing` was not visually observed. |
 
 Ring-full and asynchronous writer failures use the same coordinated terminal
 path as Stop rather than the old destructive abort. Ring full never overwrites
@@ -1435,7 +1450,7 @@ does not provide physical E8 evidence.
 | Capture priority / B5 | **Implemented / Unverified** | Static configured/requested ordering remains correct. The post-label run had zero terminal gap/overflow counters, 21/1,024 ring high-water, no capture/writer failure, and passing K4 under active upload work, but it could not prove both `swdraw` workers live and K5 failed. B5 remains Not Established; the loaded label guard is not a fix claim. |
 | Storage/ring failure / F6 | **Implemented / Unverified** | Source behavior and historical storage-exhaustion support remain, but the post-label run stopped before storage exhaustion and does not establish F6. Wider board fault coverage remains unverified. |
 | Sequential upload and closed-file isolation | **Implemented / Unverified** | One worker retained and eventually delivered/cleaned exact indexes 1 through 10 in FIFO order. Segment 1's four attempts head-of-line blocked all later dispatch; E7 passed, while targeted active/unfinished-file exclusion remains unverified. |
-| E8 uploader diagnostics | **Implemented / Unverified** | Historical run `esp32s3-dev-130129668` remains a valid earlier-firmware E8 pass. Pre-label `7c683ae` failed 0/12; post-label `5d8b2df` failed 0/9, with segment 1 stalled across three failed write attempts before rapid post-reassociation recovery. The appended per-call aggregates are measurement-only and have no physical samples yet. |
+| E8 uploader diagnostics | **Implemented / Unverified** | Historical run `esp32s3-dev-130129668` remains a valid earlier-firmware E8 pass. Pre-label `7c683ae` passed 0 of 12 full segments; post-label `5d8b2df` passed 0 of 9 full segments, with segment 1 stalled across three failed write attempts before rapid post-reassociation recovery. The appended per-call aggregates are measurement-only and have no physical samples yet. |
 | Finalized retention / F1 | **Partial / Unverified** | The post-label run gives qualified run-scoped support: every finalized index 1 through 10 remained through failures until matching ACK and cleanup. The prior panic-reboot result still leaves pre-ACK reboot readability and filesystem/power-loss durability incomplete. |
 | ACK-driven deletion / F2 | **Implemented** | Matching ACK invokes WAV-first sidecar cleanup; the post-label run emitted exact cleanup-complete indexes 1 through 10 and F2 passed. Cleanup-failure retry without reposting remains statically implemented but physically untested. |
 | Retry metadata and interrupted commit recovery | **Implemented / Unverified** | Canonical metadata is write-once, retries update RAM/headers, and a valid temporary sidecar can be promoted; failure/reboot behavior needs physical proof. |
@@ -1495,7 +1510,7 @@ requirements.
 | E4, E5, E7 | Sections 4, 5, 8, 9 | Post-label active socket-write work overlapped continued recording, supporting E5 without a pre-Stop ACK; exact FIFO ACK/cleanup indexes 1..10 pass E7. E4 outage behavior remains unverified and K8 is unrun |
 | E9 | Sections 3, 4, 5, 8, 11 | Exact-identity retry/error source paths remain implemented. The post-label run visually showed `Upload error` after Stop and no error after drain, but persistence through the exact ACK was not continuously observed and the fault matrix was unrun; E9 remains Not Established |
 | E6 | Sections 2, 6 | Implemented HTTP POST only |
-| E8 | Sections 4, 5, 11, 12 | Historical run `esp32s3-dev-130129668` passed for earlier firmware; pre-label `7c683ae` passed 0/12 and post-label `5d8b2df` passed 0/9. The new bounded per-call socket-write aggregates are measurement-only, preserve behavior, and remain physically unpopulated |
+| E8 | Sections 4, 5, 11, 12 | Historical run `esp32s3-dev-130129668` passed for earlier firmware; pre-label `7c683ae` passed 0 of 12 full segments and post-label `5d8b2df` passed 0 of 9 full segments. The new bounded per-call socket-write aggregates are measurement-only, preserve behavior, and remain physically unpopulated |
 | E10 | Sections 2, 10 | Same-LAN HTTP implemented; public use requires HTTPS |
 | F1 | Sections 4, 6, 8, 12 | Partial/unverified; the post-label run provides only qualified run-scoped retention support for exact indexes 1..10 through failures, ACKs, and cleanup, while wider power-loss durability remains incomplete |
 | F2 | Sections 6, 8, 12 | Implemented WAV-first acknowledgment-driven cleanup; post-label exact cleanup indexes 1..10 pass F2, while cleanup-failure retry remains physically untested |
