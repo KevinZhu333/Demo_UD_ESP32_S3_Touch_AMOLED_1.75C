@@ -1,7 +1,7 @@
 # ESP32 Device-to-Cloud Audio Demo Design
 
 > **Status:** v1 · Partially implemented
-> **Date:** 2026-08-04
+> **Date:** 2026-08-05
 > **Role:** This document describes how the agreed demo contract in
 > [spec.md](spec.md) is or will be implemented. It does not redefine that
 > contract. Proposed changes are agreed first in [idea.md](idea.md), promoted
@@ -197,9 +197,23 @@ validation failure latches `Upload error` to its exact run ID and segment
 index. A pure disconnected Wi-Fi wait does not raise it. Reconnect, retry
 start, Stop, refresh, sleep/wake, and unrelated ACKs do not clear it; the same
 run/index matching ACK clears it before cleanup, so cleanup failure remains
-`Stopped · finalizing` without being represented as another POST. These source
-paths compile, but the complete UI lifecycle and failure transitions have not
-yet been exercised on the physical board.
+`Stopped · finalizing` without being represented as another POST.
+
+The 200 ms renderer now reads each periodically refreshed label's current text
+and mutates `wifi_label`, `segment_count_label`, `upload_error_label`, or
+`status_label` only when its intended text differs. Event-driven status updates
+use the same comparison. This introduces no second UI cache and preserves the
+single synchronized recorder snapshot, exact upload-error identity, lifecycle
+counts, button gates, display sleep, and double-tap wake. The change is
+**Implemented / Unverified**. Redundant LVGL invalidation is the leading
+source-correlated hypothesis for the current throughput regression, not an
+established root cause, and a later authorized physical run must determine
+whether B5 or E8 improves.
+
+The lifecycle source paths compile. Current run `esp32s3-dev-430086770`
+exercised them on the board, but automatic storage-exhaustion Stop prevented
+the requested primary lifecycle from passing; targeted UI failure transitions
+and a successful lifecycle remain unverified.
 
 ## 4. Audio capture and segment lifecycle
 
@@ -782,6 +796,56 @@ overall demo-completion gate remain open. Historical failed-run evidence
 remains preserved in ignored evidence directories, and the lowest-index
 selection rule remains implemented in source.
 
+### Current UI-lifecycle run and corrective status
+
+The pre-correction clean-HEAD run `esp32s3-dev-430086770`, preserved under
+ignored evidence root
+`device-audio-segments/evidence/ui-lifecycle-20260805T014855Z`, used an
+ESP-IDF 6.0.2 build of commit `7c683ae`. Ordinary flash excluded the storage
+partition, and the run began with an empty FATFS namespace reporting
+`7,237,632 / 7,237,632` total/free bytes. The session stopped automatically
+after `121.487 s` and produced twelve full 10.048-second segments plus one
+64 ms partial. Finalize, matching-ACK, cleanup, receiver, and checksum evidence
+contains exactly indexes 1 through 13, with no missing or duplicate artifact.
+
+This run failed B5 and E8. None of its twelve full segments met E8, pending
+count peaked at 12, and the automatic Stop boundary did not reach pending zero
+until `219.695 s` later, so K6 failed. Terminal `local_gap_count=1` and
+`storage_overflow_count=1`. Three separate queue-full warnings occurred; the
+value 2 was only the recorder-error snapshot logged before segment 13
+finalized, not the terminal queue-overflow count. K1, K2, K3, and K5 passed for
+this run. K4 and K9 were not established, K8 remains explicitly deferred, and
+the requested primary lifecycle failed.
+
+K7 is **Not Established** for this run because the required operator Stop did
+not occur. The final partial's matching ACK and pending-zero transition
+`219.695 s` after the automatic boundary is adverse diagnostic evidence, not a
+formal K7 sample.
+
+The observed failure chain begins before FIFO backlog can explain the
+regression: segment 1's first attempt took `77.997 s`, including `68.082 s` in
+socket writes, versus the historical corrected-run full-segment mean of
+`1.306 s` in socket writes. Backlog then accumulated until the FATFS reserve
+check rejected a write with `ESP_ERR_NO_MEM`. The PSRAM ring did not fill
+(`24 / 1,024` slots high-water), and writer cadence remained approximately
+`10.052 s`. Small reachability probes establish endpoint liveness only; they
+do not exclude bulk TCP loss or retransmission, receiver-window stalls, or
+slow receiver body consumption. The underlying cause of the socket-write
+delay remains unresolved.
+
+The automatic storage-exhaustion path gives run-scoped physical support for
+F6: capture halted visibly, and every finalized segment was preserved through
+matching ACK and cleanup. This was not a clean or gap-free Stop because B5
+failed. F1 remains partial, F2 passed for this run, and F5 gains run-scoped
+no-loss support while remaining incomplete for wider power-loss and filesystem
+durability.
+
+Historical run `esp32s3-dev-130129668` remains valid E8 evidence for its
+earlier firmware, but it does not verify commit `7c683ae` or the new
+change-sensitive label update. That update is **Implemented / Unverified**;
+redundant LVGL invalidation remains a source-correlated leading hypothesis,
+not an established root cause or an E8 fix.
+
 ## 6. HTTP request and acknowledgment contract
 
 The device sends one request for each fully closed segment:
@@ -905,12 +969,12 @@ demo.
 | --- | --- | --- |
 | Brief Wi-Fi loss | Keep recording; retain and later drain closed segments. | Retry and Offline/local-recording presentation implemented; physical E4/K8 behavior remains unverified and K8 is deferred. |
 | Connected upload-work or ACK failure | Preserve WAV/metadata and retry sequentially; latch the identity-bound nonterminal UI error until its matching ACK. | Implemented from SHA/file/client/HTTP/ACK work after the Wi-Fi gate, with a 5-second retry delay; canonical metadata is not rewritten, pure offline waits do not latch the UI error, and physical G5/E9 failure testing is unverified. |
-| Upload queue full | Preserve closed data for the authoritative lowest-index filesystem scan. | Implemented; the queue is only a wake hint, the overflow counter is incremented, and the overflow event is logged. |
-| Finalized segment awaiting ACK/cleanup | Retain its WAV and complete metadata until a matching ACK; then retry acknowledgment-driven cleanup until every artifact and reservation is gone. | **Partial / Unverified (F1).** Source retention and cleanup gating exist, and the normal FATFS run physically acknowledgment-cleaned all 21 segments. The failed panic-reboot run retained segment 1 by name but could not read it fully, so filesystem/power-loss durability is not established. |
-| Matching ACK | Delete the acknowledged WAV and sidecars to release storage, then release the reservation. | **Implemented (F2).** WAV-first cleanup retries without another POST if any deletion fails. |
+| Upload queue full | Preserve closed data for the authoritative lowest-index filesystem scan. | Implemented; the queue is only a wake hint, the overflow counter is incremented, and the overflow event is logged. Run `esp32s3-dev-430086770` emitted three queue-full warnings; the value 2 was an intermediate recorder-error snapshot, not the terminal count. |
+| Finalized segment awaiting ACK/cleanup | Retain its WAV and complete metadata until a matching ACK; then retry acknowledgment-driven cleanup until every artifact and reservation is gone. | **Partial / Unverified (F1).** Source retention and cleanup gating exist; the latest UI-lifecycle run retained, ACKed, and cleaned all 13 finalized segments despite storage exhaustion. The failed panic-reboot run retained segment 1 by name but could not read it fully, so filesystem/power-loss durability is not established. |
+| Matching ACK | Delete the acknowledged WAV and sidecars to release storage, then release the reservation. | **Implemented (F2).** WAV-first cleanup retries without another POST if any deletion fails; the latest UI-lifecycle run physically cleaned exact indexes 1 through 13. |
 | Reboot with closed segments | Resume from persisted metadata after Wi-Fi returns. | **Partial / Unverified.** Canonical recovery and valid temporary-sidecar promotion exist, but the panic reboot in `esp32s3-dev-225302680` left FATFS reporting zero free space and segment 1 failing full-file SHA. Filesystem-wide power-loss corruption recovery is unresolved. |
 | Power loss with active segment | Recovery is not required for this demo. | The active WAV is outside closed-segment durability, has no finalized metadata, and is never uploaded as-is. |
-| Storage reserve or PSRAM ring exhausted | Stop capture and show a visible error; never reduce quality, overwrite buffered PCM, or delete older audio. | **Implemented / Unverified (F6).** Admission closes, the first error is latched, valid published blocks drain/finalize in order where storage remains usable, and the UI enters `Storage error`; physical behavior is unverified. |
+| Storage reserve or PSRAM ring exhausted | Stop capture and show a visible error; never reduce quality, overwrite buffered PCM, or delete older audio. | **Implemented / Unverified (F6).** Run `esp32s3-dev-430086770` gives run-scoped physical support: FATFS reserve exhaustion halted capture visibly and all finalized audio survived through ACK cleanup. It was not clean or gap-free because B5 failed, and broader fault coverage remains unverified. |
 | Stop with pending files | End session recording at the F8 lock boundary; continue discard-only I2S draining and pending uploads; show stopped until the G7 cleanup gate passes. | Recorder boundary/upload continuation and uploading/finalizing/Complete UI progression are implemented; physical G6/G7 evidence is unverified. |
 
 Ring-full and asynchronous writer failures use the same coordinated terminal
@@ -1006,15 +1070,20 @@ in the verification evidence; it is not exempt as tooling-only work.
 | Work | Current task | Priority | Role |
 | --- | --- | ---: | --- |
 | I2S read and PSRAM publication | `audio_capture` | 7 | Highest application-controlled priority; drains I2S and publishes one complete block through the short admission boundary. |
-| Rendering, timers, and touch dispatch | `lvgl` | 6 | ESP LVGL adapter worker. |
+| LVGL timers, touch, and render dispatch | `lvgl` | 6 | ESP LVGL adapter worker. |
 | FATFS append, rotation, and in-session finalization | `audio_writer` | 5 | Sole PSRAM-ring consumer and active-WAV writer. |
 | Start/Stop commands and recorder initialization/finalization | `app_cmd` | 4 | Keeps namespace scans, storage setup, writer drain, and finalization out of LVGL callbacks. |
+| Software rasterization | `swdraw` (two tasks) | 3 | LVGL software-draw workers created by the configured two draw units. |
 | Sequential upload | `seg_upload` | 3 | Hashes and sends closed WAVs only. |
 | Application network orchestration | `defer_net`, `wifi_retry` | 3 | Starts Wi-Fi/recovery and schedules reconnect attempts. |
 
 These are application-created or application-configured tasks; the ordering
 does not describe or constrain ESP-IDF's internal Wi-Fi, TCP/IP, or system-task
-priorities. The listed tasks are not core-pinned. A recorder mutex protects
+priorities. The tracked `CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=2` causes bundled
+LVGL's `lv_draw_sw_init()` to create exactly two tasks named `swdraw`. The
+effective `CONFIG_LV_DRAW_THREAD_PRIO=3` is passed through the FreeRTOS backend
+as `tskIDLE_PRIORITY + 3`, which is priority 3 here. The listed tasks are not
+core-pinned. A recorder mutex protects
 the short admission state, ring indexes/count, latched writer result, and
 statistics. The writer uses that mutex only for short state/statistics work,
 including selecting or releasing a ring slot; the selected tail remains
@@ -1069,18 +1138,21 @@ same buffer and does not grow its fixed 8,192-byte stack. This bounded E8/J5
 change addresses the measured call-heavy uploader path and introduces no
 fallback allocation or second worker.
 
-B5 remains **Implemented / Unverified** at the complete-requirement level.
-Corrected run `esp32s3-dev-130129668` physically exercised the current
-16,384-byte uploader buffer with concurrent capture, FATFS rotation, upload,
-display activity, and cleanup. Its startup trace shows capture/recorder
-resources before uploader startup; the run reported no I2S, recorder, writer,
-publication, or allocation failure, and terminal `local_gap_count` and
-`storage_overflow_count` were both zero. K5 also passed. However, the required
-live task-list inspection was not recorded. K4 subsequently passed for this
-same loaded run, but the combined loaded live-task/K4 procedure was not
-recorded as the final B5 check, so this run is supporting B5 evidence rather
-than a complete B5 pass. Heap diagnostics remain context, not an additional
-arbitrary threshold.
+B5 remains **Implemented / Unverified** at the complete-requirement level. The
+source-backed table establishes that priority-7 capture is above the adapter's
+priority-6 `lvgl` task, both priority-3 `swdraw` tasks, and every other listed
+application-controlled task. Historical run `esp32s3-dev-130129668`
+physically exercised the 16,384-byte uploader buffer with concurrent capture,
+FATFS rotation, upload, display activity, and cleanup. It reported no I2S,
+recorder, writer, publication, or allocation failure and zero terminal gap and
+overflow counters, but its required live-task inspection and combined loaded
+live-task/K4 final procedure were not recorded.
+
+The later UI-lifecycle run `esp32s3-dev-430086770` failed B5 with terminal
+`local_gap_count=1` and `storage_overflow_count=1` after uploader backlog
+exhausted the FATFS reserve. The change-sensitive label update does not alter
+task priority or affinity and is not physical evidence that B5 is fixed. Heap
+diagnostics remain context, not an additional arbitrary threshold.
 
 ## 10. Configuration and secret boundaries
 
@@ -1221,20 +1293,20 @@ evidence and every K1-K9 condition needs physical-board evidence.
 
 | Area | Status | Evidence or gap |
 | --- | --- | --- |
-| Board, display, microphone/I2S, wear-levelled FATFS initialization | **Implemented / Unverified** | Corrected run `esp32s3-dev-130129668` mounted the full `7,237,632`-byte usable volume and completed `239.569 s` of microphone/Wi-Fi operation without panic or reboot. Display K9, failure, and reboot behavior still need targeted board evidence. |
-| PSRAM ring and writer startup | **Implemented / Unverified** | The corrected run exercised the 4 MiB ring and priority-5 writer across 24 segments with a 22-slot maximum high-water and no allocation or writer failure; the complete live-task inspection remains unrecorded. |
-| PCM WAV creation, Stop boundary, and nominal 10-second rotation | **Implemented / Unverified** | The corrected run produced twenty-three 10.048-second/643,072-byte full segments plus one 8.448-second/540,672-byte final partial with a 17 ms receiver/session duration difference. Exact lossless K4 boundary listening passed with no findings; exact sample-level F8 behavior remains unverified. |
+| Board, display, microphone/I2S, wear-levelled FATFS initialization | **Implemented / Unverified** | UI-lifecycle run `esp32s3-dev-430086770` began on the full empty `7,237,632`-byte usable volume and had no panic, reboot, or Wi-Fi disconnect, but storage exhaustion ended capture and K9 was not established. The new label update has no physical evidence. |
+| PSRAM ring and writer startup | **Implemented / Unverified** | The latest run exercised the 4 MiB ring and priority-5 writer across 13 segments; ring high-water remained 24/1,024 and writer cadence approximately 10.052 seconds, but the complete live-task inspection remains unrecorded. |
+| PCM WAV creation, Stop boundary, and nominal 10-second rotation | **Implemented / Unverified** | The latest run produced twelve 10.048-second full segments plus one 64 ms partial with exact receiver indexes 1 through 13. It stopped automatically on storage exhaustion, so operator-Stop timing and K4 were not established; exact sample-level F8 behavior remains unverified. |
 | STA Wi-Fi, status, and Start gate | **Implemented / Unverified** | Event-driven connection and reconnect expose Connecting/Connected/Offline; the 200 ms UI refresh and both Start command layers require Connected. The new UI firmware has no physical E3/G3 evidence. |
-| Capture priority / B5 | **Implemented / Unverified** | The corrected run completed concurrent capture, writes, current-buffer uploads, UI activity, and cleanup with zero reported I2S/publication/write/allocation failures and zero terminal gap/overflow counters; K5 and K4 passed. The full live-task inspection and combined loaded live-task/K4 final procedure remain unrecorded, so complete B5 stays open. |
-| Storage/ring failure / F6 | **Implemented / Unverified** | Ring full and asynchronous writer failures latch the first result, close admission, coordinate drain/finalization where valid, preserve finalized audio, avoid unfinished enqueue, and surface `Storage error`; board fault behavior is unverified. |
-| Sequential upload and closed-file isolation | **Implemented / Unverified** | One worker delivered and cleaned all 24 corrected-run segments exactly once and in index order while capture continued. Targeted active/unfinished-file exclusion and failure/retry evidence remain unverified. |
-| E8 uploader-buffer correction and aggregate timing | **Implemented; E8 physically passed** | Run `esp32s3-dev-130129668` passed E8 for all 23 full segments at `4.821 / 7.099696 / 8.123 s` min/mean/max finalize-to-ACK, with `4,188` bytes minimum uploader stack. Mean total attempt was `7.941675 s`; the 1.877-second worst-case margin is one-run evidence, not a general repeatability claim. |
-| Finalized retention / F1 | **Partial / Unverified** | The corrected normal run retained, ACKed, and cleanup-gated all 24 finalized segments. The prior panic-reboot run still leaves pre-ACK reboot readability and filesystem/power-loss durability incomplete. |
-| ACK-driven deletion / F2 | **Implemented** | Matching ACK invokes WAV-first sidecar cleanup; the corrected run emitted 24 ordered cleanup-complete events. Cleanup-failure retry without reposting remains statically implemented but physically untested. |
+| Capture priority / B5 | **Implemented / Unverified** | Source inspection confirms capture priority 7 exceeds the priority-6 `lvgl` task, two priority-3 `swdraw` tasks, and all other listed application tasks. The latest run nevertheless failed B5 with terminal gap/overflow counts of 1/1 after uploader backlog exhausted storage. The label correction is unverified, and the live-task/loaded-K4 procedure remains open. |
+| Storage/ring failure / F6 | **Implemented / Unverified** | The latest run visibly halted capture on FATFS reserve exhaustion and preserved every finalized segment through ACK cleanup, supplying run-scoped F6 support. It was not clean or gap-free because B5 failed; wider board fault behavior remains unverified. |
+| Sequential upload and closed-file isolation | **Implemented / Unverified** | One worker eventually delivered and cleaned exact indexes 1 through 13 in order in the latest run, with no missing, duplicate, or checksum-invalid receiver artifact. Targeted active/unfinished-file exclusion and failure/retry evidence remain unverified. |
+| E8 uploader-buffer correction and aggregate timing | **Implemented / Unverified** | Historical run `esp32s3-dev-130129668` remains a valid E8 pass for its earlier firmware. The later `7c683ae` UI-lifecycle run failed E8 for all 12 full segments; segment 1 spent 68.082 seconds in socket writes. The new label comparison is unverified and does not establish an E8 fix or root cause. |
+| Finalized retention / F1 | **Partial / Unverified** | The latest run retained, ACKed, and cleanup-gated all 13 finalized segments through storage exhaustion. The prior panic-reboot result still leaves pre-ACK reboot readability and filesystem/power-loss durability incomplete. |
+| ACK-driven deletion / F2 | **Implemented** | Matching ACK invokes WAV-first sidecar cleanup; the latest run emitted exact cleanup-complete indexes 1 through 13. Cleanup-failure retry without reposting remains statically implemented but physically untested. |
 | Retry metadata and interrupted commit recovery | **Implemented / Unverified** | Canonical metadata is write-once, retries update RAM/headers, and a valid temporary sidecar can be promoted; failure/reboot behavior needs physical proof. |
-| Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | Scanning/recovery and non-formatting mount failure exist, but the failed FATFS run reported zero free space and an unreadable retained WAV after panic reboot. The exact corruption mechanism and filesystem-wide recovery remain unresolved. |
+| Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | The latest storage-exhaustion run gives run-scoped F5 no-loss support because all 13 finalized artifacts survived to ACK cleanup. Scanning/recovery and non-formatting mount failure exist, but the earlier panic-reboot unreadability means wider power-loss/filesystem durability and F3 remain unresolved. |
 | Sixty-second outage capacity / F7 | **Partial / Unverified** | The checkpoint's empty FATFS reported `7,237,632` usable free bytes, passing the `5,210,464`-byte K8 precondition. The 60-second outage/catch-up run is explicitly deferred and was not performed. |
-| Lifecycle evidence | **Implemented / Unverified** | The prior corrected run passed E8 and K1-K7 plus the uploader stack gate, but it is not physical verification of this UI firmware. K9 was not established, K8 is deferred/unverified, wider normative and durability gaps remain, and the demo is incomplete. |
+| Lifecycle evidence | **Implemented / Unverified** | UI-lifecycle run `esp32s3-dev-430086770` passed K1, K2, K3, and K5 but failed B5, E8, K6, and the requested primary lifecycle. K7 is Not Established because no operator Stop occurred; K4/K9 are Not Established, and K8 remains deferred. The new label correction is not board-verified. |
 | Minimal receiver | **Implemented** | Route, fail-closed token validation, idempotence, artifacts, summaries, conflict handling, and the injective/path-safe run-directory mapping with exact identity and length checks are receiver-tested. |
 | Start/Stop-only interface | **Implemented** | No Play or local playback path remains. |
 | Wi-Fi status and upload counts | **Implemented / Unverified** | The independent Wi-Fi label and current-session matching-ACK/pending counts compile; recovery ACKs remain excluded. E3/G3/G5 presentation needs board evidence. |
@@ -1243,9 +1315,9 @@ evidence and every K1-K9 condition needs physical-board evidence.
 | Second-session storage safety / G9 | **Implemented / Unverified** | UI callback, command task, and recorder backend gate Start through prior Complete and authoritative namespace clearance; physical reject-cleanup-reconnect-second-Start evidence is unrun. |
 | Firmware run identity / H2 | **Partial** | The boot-relative run ID distinguishes Starts within one boot but is not guaranteed unique across reboot. |
 | Receiver run namespace / H3 | **Implemented** | Canonical lowercase IDs remain compatible; every other accepted exact UTF-8 ID has a disjoint hex directory, with alias/path/case tests. |
-| Completion UI | **Implemented / Unverified** | The lifecycle snapshot and 200 ms LVGL rendering provide cleanup-gated session Complete without treating it as A2 demo completion; the new UI firmware is not board-verified. |
+| Completion UI | **Implemented / Unverified** | The lifecycle snapshot and 200 ms LVGL rendering provide cleanup-gated session Complete without treating it as A2 demo completion. The pre-correction board run failed the requested primary lifecycle after automatic storage exhaustion, and the change-sensitive label update is unverified. |
 | Configuration and secret handling | **Partial** | Receiver token enforcement fails closed and local `sdkconfig` is ignored, but the configured SSID is currently logged. |
-| Display sleep and double-tap wake | **Implemented / Unverified** | Code preserves session state, but K9 has no physical evidence. |
+| Display sleep and double-tap wake | **Implemented / Unverified** | Code preserves session state, but K9 was Not Established in the latest run and has no passing physical evidence. |
 | A1-J5 plus K1-K9 completion gate | **Partial / Unverified** | Normative gaps remain and no complete physical-board K evidence set is recorded; the demo must not be declared complete. |
 
 ## 13. Key tradeoffs
@@ -1274,7 +1346,7 @@ requirements.
 | A4 | Sections 1, 2, 11 | Supported board completed the corrected FATFS capture/upload run; remaining acceptance evidence is incomplete |
 | B1, B3, B4 | Sections 4, 11 | Exact lossless concatenation of the 24 corrected-run WAVs passed K4 listening across all 23 boundaries with no findings; the current stereo PCM path remains |
 | B2 | Sections 1, 4, 6 | Implemented 16 kHz, PCM16, two-channel path |
-| B5 | Sections 4, 5, 9, 11, 12 | Implemented/unverified; the corrected current-buffer run reported zero capture/writer/allocation failures and zero terminal gap/overflow counters and passed K4/K5, but the complete live-task inspection and combined loaded live-task/K4 final procedure remain open |
+| B5 | Sections 4, 5, 9, 11, 12 | Source ordering remains implemented, including two source-verified priority-3 `swdraw` tasks below capture; `esp32s3-dev-430086770` failed B5 with terminal gap/overflow counts of 1/1, and the label correction plus complete live-task/loaded-K4 procedure remain unverified |
 | B6, B7 | Sections 4, 9, 11 | Structured run evidence supports PSRAM decoupling and FIFO rotation, and operator K4 listening to the exact ordered concatenation found no obvious gap, corruption, or repetition across all 23 corrected-run boundaries; exact sample-level F8 proof remains open |
 | B8 | Sections 1, 13 | Implemented by absence of DSP |
 | C1, C5 | Sections 1, 4, 13 | Implemented uncompressed first proof |
@@ -1288,19 +1360,19 @@ requirements.
 | E4, E5, E7 | Sections 4, 5, 8, 9 | The corrected 24-segment run supplies supporting concurrent-upload and ordered-delivery evidence for E5/E7; E4's source presentation/capture isolation is implemented but induced-outage behavior remains unverified, and K8 is deferred |
 | E9 | Sections 3, 4, 5, 8, 11 | File retention/retry and exact-identity persistent `Upload error` are implemented for retryable SHA/file/client/HTTP/ACK failures after the connected Wi-Fi gate; pure offline waits do not latch, and fault injection plus physical persistence/clear behavior remain unverified |
 | E6 | Sections 2, 6 | Implemented HTTP POST only |
-| E8 | Sections 4, 5, 11, 12 | Implemented and physically passed in corrected run `esp32s3-dev-130129668`: all 23 full segments were below 10 seconds at `4.821 / 7.099696 / 8.123 s` min/mean/max; the 1.877-second worst-case margin is not a repeatability claim |
+| E8 | Sections 4, 5, 11, 12 | Historical run `esp32s3-dev-130129668` passed for its earlier firmware; the later `7c683ae` run failed 0/12 after first-attempt socket-write inflation. The new label comparison is implemented/unverified and is neither a root-cause nor fix claim |
 | E10 | Sections 2, 10 | Same-LAN HTTP implemented; public use requires HTTPS |
-| F1 | Sections 4, 6, 8, 12 | Partial/unverified; corrected-run retention and cleanup gating passed for 24 segments, but the panic-reboot readability result leaves power-loss durability incomplete |
-| F2 | Sections 6, 8, 12 | Implemented WAV-first acknowledgment-driven cleanup, with 24 corrected-run cleanup-complete events; cleanup-failure retry remains physically untested |
+| F1 | Sections 4, 6, 8, 12 | Partial/unverified; the latest run retained and cleanup-gated exact indexes 1 through 13 through storage exhaustion, but the panic-reboot readability result leaves power-loss durability incomplete |
+| F2 | Sections 6, 8, 12 | Implemented WAV-first acknowledgment-driven cleanup; the latest run cleanup-completed exact indexes 1 through 13, while cleanup-failure retry remains physically untested |
 | F3 | Sections 5, 8, 12 | Partial/unverified; canonical/tmp recovery and non-formatting FATFS mount failure exist, but the observed post-panic zero-free-space state and failed SHA leave filesystem-wide corruption recovery unresolved |
 | F4 | Section 8 | Intentional demo limitation |
-| F5 | Sections 4, 5, 8, 12 | Partial/unverified; reservations, Start gating, and ambiguous-artifact preservation prevent silent reuse, but observed post-panic FATFS corruption and physical preservation evidence remain |
-| F6 | Sections 8, 12 | Implemented/unverified; ring/storage failure closes admission, preserves earlier finalized audio and buffered ownership, avoids unfinished enqueue/destructive abort, and surfaces `Storage error`; physical behavior is unverified |
+| F5 | Sections 4, 5, 8, 12 | Partial/unverified; the latest run provides run-scoped no-loss support for all 13 finalized segments, but observed post-panic FATFS corruption leaves wider power-loss/filesystem preservation incomplete |
+| F6 | Sections 8, 12 | Implemented/unverified with run-scoped support: the latest run halted capture visibly on storage exhaustion and preserved all finalized audio through cleanup; B5 failed, so the stop was not clean or gap-free, and wider fault coverage remains open |
 | F7 | Sections 8, 11, 12 | Partial/unverified; the FATFS boot usable-space precondition passed at 7,237,632 bytes, but K8's 60-second outage/catch-up run is deferred and remains unrun |
 | F8 | Sections 3, 4, 8 | Exact mutex-protected PSRAM publication boundary, writer drain, discard-only I2S, and non-LVGL Stop command path are implemented; Stop/final-partial timing has physical support, while exact sample evidence remains incomplete |
 | G1, G2 | Sections 3, 12 | Implemented Start/Stop only; playback absent |
-| G3, G5, G6, G7 | Sections 3, 5, 11, 12 | Wi-Fi status, current-session counts, exact finalized uploader-target index, identity-bound Upload error, and cleanup-gated uploading/finalizing/Complete lifecycle are implemented; physical UI and fault evidence are missing |
-| G4, G8 | Sections 3, 12 | Implemented in code; display behavior unverified physically |
+| G3, G5, G6, G7 | Sections 3, 5, 11, 12 | Wi-Fi status, current-session counts, exact finalized uploader-target index, identity-bound Upload error, and cleanup-gated lifecycle remain implemented; the failed current run did not verify the requested primary lifecycle, and the change-sensitive label update is unverified |
+| G4, G8 | Sections 3, 12 | Implemented in code; K9 was Not Established in the latest run and display behavior remains unverified physically |
 | G9 | Sections 3, 8, 11, 12 | Implemented/unverified through UI, command, and authoritative recorder gates; physical reject-cleanup-reconnect-restart evidence is missing |
 | H1, H7, H8, H9 | Sections 1, 7 | Implemented minimal one-device receiver scope |
 | H2 | Sections 4, 8, 12 | Partial; boot-relative firmware identity is unique only within one boot |
@@ -1311,9 +1383,9 @@ requirements.
 | I4 | Sections 6, 10, 11 | Implemented demo-token boundary with fail-closed receiver tests |
 | I5, I6 | Sections 3, 4, 8 | Explicit Start/Stop plus awake Recording/local-recording presentation are implemented; corrected-run Stop/final-partial delivery has physical support, while exact publication-boundary and new-UI evidence remain incomplete |
 | I7, I8 | Sections 7, 10 | Implemented raw-audio/manual-retention demo boundary |
-| J1, J2, J3, J5 | Sections 1, 5, 9, 13 | Fixed scope constraints; measured uploader throughput justified only one bounded 16,384-byte internal task-lifetime buffer, and corrected-run stack/heap diagnostics support that choice without authorizing broader battery, Bluetooth, memory, or power optimization |
-| J4 | Sections 5, 11 | The corrected run supplies supporting physical evidence for microphone capture, normal Wi-Fi, and concurrent upload; wider hardware acceptance remains incomplete |
-| K1, K2, K3, K4 | Section 11 | Corrected run `esp32s3-dev-130129668` passed K1 at 239.569 seconds, K2 with exact indexes 1..24, K3 with a 17 ms duration difference, and K4 across all 23 exact lossless boundaries with no findings |
-| K5, K6, K7 | Sections 5, 8, 11 | The corrected run passed K5 with 23 pre-Stop ACKs plus the operator's Recording-to-Stopped observation, K6 with peak pending 1 and zero 2.370 seconds after Stop, and K7 with the 8.448-second final partial ACKed 2.370 seconds after Stop |
+| J1, J2, J3, J5 | Sections 1, 5, 9, 13 | Fixed scope constraints; the bounded label comparison is the only new throughput correction. It adds no cache, task, or broader memory/power optimization and remains physically unverified |
+| J4 | Sections 5, 11 | The latest run supplies physical evidence of microphone capture, normal Wi-Fi, and concurrent upload, but it failed B5/E8 and does not complete wider hardware acceptance |
+| K1, K2, K3, K4 | Section 11 | Latest run `esp32s3-dev-430086770` passed K1-K3 with exact indexes 1..13 and valid checksums; K4 was Not Established. Historical earlier-firmware K4 evidence remains preserved but does not verify the new correction |
+| K5, K6, K7 | Sections 5, 8, 11 | The latest run passed K5, failed K6 with pending peak 12 and zero 219.695 seconds after automatic Stop, and left K7 Not Established because no operator Stop occurred; the same 219.695-second timing is adverse diagnostic evidence only |
 | K8 | Sections 5, 8, 11, 12 | The usable-space precondition passed at 7,237,632 bytes; the separate 60-second outage/catch-up run is explicitly deferred, unrun, and unverified |
-| K9 | Sections 3, 11, 12 | Wake path and synchronized 200 ms current-session state/count refresh are implemented; physical sleep/double-tap/count evidence is unverified |
+| K9 | Sections 3, 11, 12 | Wake path and synchronized 200 ms change-sensitive state/count refresh are implemented; K9 was Not Established in the latest run and remains physically unverified |

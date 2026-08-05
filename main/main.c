@@ -580,6 +580,20 @@ static void audio_capture_task(void *pvParameters)
     }
 }
 
+static void set_label_text_if_changed(lv_obj_t *label, const char *text)
+{
+    if (label == NULL || text == NULL)
+    {
+        return;
+    }
+
+    const char *current = lv_label_get_text(label);
+    if (current == NULL || strcmp(current, text) != 0)
+    {
+        lv_label_set_text(label, text);
+    }
+}
+
 static void status_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
@@ -606,10 +620,7 @@ static void status_timer_cb(lv_timer_t *timer)
     {
         wifi_text = "Wi-Fi: Offline";
     }
-    if (wifi_label != NULL)
-    {
-        lv_label_set_text(wifi_label, wifi_text);
-    }
+    set_label_text_if_changed(wifi_label, wifi_text);
 
     char counts[48];
     snprintf(counts,
@@ -617,15 +628,9 @@ static void status_timer_cb(lv_timer_t *timer)
              "Uploaded %" PRIu32 " · Pending %" PRIu32,
              recorder.segments_uploaded,
              recorder.pending_segments);
-    if (segment_count_label != NULL)
-    {
-        lv_label_set_text(segment_count_label, counts);
-    }
-    if (upload_error_label != NULL)
-    {
-        lv_label_set_text(upload_error_label,
-                          recorder.upload_error ? "Upload error" : "");
-    }
+    set_label_text_if_changed(segment_count_label, counts);
+    set_label_text_if_changed(upload_error_label,
+                              recorder.upload_error ? "Upload error" : "");
 
     char status[STATUS_MESSAGE_LEN];
     if (state == APP_UI_STATE_STARTING || state == APP_UI_STATE_RECORD_STARTING)
@@ -746,10 +751,7 @@ static void refresh_recording_controls(void)
 
 static void set_status_text(const char *text)
 {
-    if (status_label)
-    {
-        lv_label_set_text(status_label, text);
-    }
+    set_label_text_if_changed(status_label, text);
 }
 
 static void record_button_event_cb(lv_event_t *event)
