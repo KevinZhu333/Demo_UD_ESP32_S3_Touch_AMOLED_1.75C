@@ -1073,17 +1073,22 @@ in the verification evidence; it is not exempt as tooling-only work.
 | LVGL timers, touch, and render dispatch | `lvgl` | 6 | ESP LVGL adapter worker. |
 | FATFS append, rotation, and in-session finalization | `audio_writer` | 5 | Sole PSRAM-ring consumer and active-WAV writer. |
 | Start/Stop commands and recorder initialization/finalization | `app_cmd` | 4 | Keeps namespace scans, storage setup, writer drain, and finalization out of LVGL callbacks. |
-| Software rasterization | `swdraw` (two tasks) | 3 | LVGL software-draw workers created by the configured two draw units. |
+| Software rasterization | `swdraw` (two configured creation attempts) | 3 requested | LVGL software-draw workers requested by the configured two draw units; successful live workers remain unverified. |
 | Sequential upload | `seg_upload` | 3 | Hashes and sends closed WAVs only. |
 | Application network orchestration | `defer_net`, `wifi_retry` | 3 | Starts Wi-Fi/recovery and schedules reconnect attempts. |
 
 These are application-created or application-configured tasks; the ordering
 does not describe or constrain ESP-IDF's internal Wi-Fi, TCP/IP, or system-task
-priorities. The tracked `CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=2` causes bundled
-LVGL's `lv_draw_sw_init()` to create exactly two tasks named `swdraw`. The
-effective `CONFIG_LV_DRAW_THREAD_PRIO=3` is passed through the FreeRTOS backend
-as `tskIDLE_PRIORITY + 3`, which is priority 3 here. The listed tasks are not
-core-pinned. A recorder mutex protects
+priorities. The tracked `CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=2` configures bundled
+LVGL's `lv_draw_sw_init()` to make exactly two calls that attempt to create
+workers named `swdraw`. `CONFIG_LV_DRAW_THREAD_PRIO=3` is passed through the
+FreeRTOS backend as `tskIDLE_PRIORITY + 3`, requesting priority 3. That backend
+uses `xTaskCreate`, rather than a pinned-task API, so the worker requests are
+unpinned. This static source establishes the configured topology and two
+creation attempts; it does not prove that both creations succeeded or that two
+workers were live during the physical run. Successful live-worker existence
+and the effective runtime topology remain subject to the B5 live-task
+inspection. A recorder mutex protects
 the short admission state, ring indexes/count, latched writer result, and
 statistics. The writer uses that mutex only for short state/statistics work,
 including selecting or releasing a ring slot; the selected tail remains
@@ -1139,9 +1144,13 @@ change addresses the measured call-heavy uploader path and introduces no
 fallback allocation or second worker.
 
 B5 remains **Implemented / Unverified** at the complete-requirement level. The
-source-backed table establishes that priority-7 capture is above the adapter's
-priority-6 `lvgl` task, both priority-3 `swdraw` tasks, and every other listed
-application-controlled task. Historical run `esp32s3-dev-130129668`
+source-backed table establishes the configured/requested ordering: priority-7
+capture is above the adapter's priority-6 `lvgl` task, the two priority-3
+`swdraw` creation attempts, and every other listed application-controlled
+task. Static source does not establish that both `swdraw` creations succeeded
+or that two workers were live; the required B5 live-task inspection remains
+the authority for successful live-worker existence and effective runtime
+topology. Historical run `esp32s3-dev-130129668`
 physically exercised the 16,384-byte uploader buffer with concurrent capture,
 FATFS rotation, upload, display activity, and cleanup. It reported no I2S,
 recorder, writer, publication, or allocation failure and zero terminal gap and
@@ -1297,7 +1306,7 @@ evidence and every K1-K9 condition needs physical-board evidence.
 | PSRAM ring and writer startup | **Implemented / Unverified** | The latest run exercised the 4 MiB ring and priority-5 writer across 13 segments; ring high-water remained 24/1,024 and writer cadence approximately 10.052 seconds, but the complete live-task inspection remains unrecorded. |
 | PCM WAV creation, Stop boundary, and nominal 10-second rotation | **Implemented / Unverified** | The latest run produced twelve 10.048-second full segments plus one 64 ms partial with exact receiver indexes 1 through 13. It stopped automatically on storage exhaustion, so operator-Stop timing and K4 were not established; exact sample-level F8 behavior remains unverified. |
 | STA Wi-Fi, status, and Start gate | **Implemented / Unverified** | Event-driven connection and reconnect expose Connecting/Connected/Offline; the 200 ms UI refresh and both Start command layers require Connected. The new UI firmware has no physical E3/G3 evidence. |
-| Capture priority / B5 | **Implemented / Unverified** | Source inspection confirms capture priority 7 exceeds the priority-6 `lvgl` task, two priority-3 `swdraw` tasks, and all other listed application tasks. The latest run nevertheless failed B5 with terminal gap/overflow counts of 1/1 after uploader backlog exhausted storage. The label correction is unverified, and the live-task/loaded-K4 procedure remains open. |
+| Capture priority / B5 | **Implemented / Unverified** | Source inspection confirms the configured/requested ordering: capture priority 7 exceeds the priority-6 `lvgl` task, two `swdraw` creation attempts requesting priority 3, and all other listed application tasks. Static source does not prove both `swdraw` creations succeeded or that two workers were live. The latest run nevertheless failed B5 with terminal gap/overflow counts of 1/1 after uploader backlog exhausted storage. The label correction is unverified, and the live-task/loaded-K4 procedure remains open. |
 | Storage/ring failure / F6 | **Implemented / Unverified** | The latest run visibly halted capture on FATFS reserve exhaustion and preserved every finalized segment through ACK cleanup, supplying run-scoped F6 support. It was not clean or gap-free because B5 failed; wider board fault behavior remains unverified. |
 | Sequential upload and closed-file isolation | **Implemented / Unverified** | One worker eventually delivered and cleaned exact indexes 1 through 13 in order in the latest run, with no missing, duplicate, or checksum-invalid receiver artifact. Targeted active/unfinished-file exclusion and failure/retry evidence remain unverified. |
 | E8 uploader-buffer correction and aggregate timing | **Implemented / Unverified** | Historical run `esp32s3-dev-130129668` remains a valid E8 pass for its earlier firmware. The later `7c683ae` UI-lifecycle run failed E8 for all 12 full segments; segment 1 spent 68.082 seconds in socket writes. The new label comparison is unverified and does not establish an E8 fix or root cause. |
@@ -1346,7 +1355,7 @@ requirements.
 | A4 | Sections 1, 2, 11 | Supported board completed the corrected FATFS capture/upload run; remaining acceptance evidence is incomplete |
 | B1, B3, B4 | Sections 4, 11 | Exact lossless concatenation of the 24 corrected-run WAVs passed K4 listening across all 23 boundaries with no findings; the current stereo PCM path remains |
 | B2 | Sections 1, 4, 6 | Implemented 16 kHz, PCM16, two-channel path |
-| B5 | Sections 4, 5, 9, 11, 12 | Source ordering remains implemented, including two source-verified priority-3 `swdraw` tasks below capture; `esp32s3-dev-430086770` failed B5 with terminal gap/overflow counts of 1/1, and the label correction plus complete live-task/loaded-K4 procedure remain unverified |
+| B5 | Sections 4, 5, 9, 11, 12 | Source ordering remains implemented: the configured two `swdraw` creation attempts request priority 3 through `tskIDLE_PRIORITY + 3` and use unpinned `xTaskCreate`, below capture priority 7. Static source does not prove both creations succeeded or that two workers were live; `esp32s3-dev-430086770` failed B5 with terminal gap/overflow counts of 1/1, and the label correction plus complete live-task/loaded-K4 procedure remain unverified |
 | B6, B7 | Sections 4, 9, 11 | Structured run evidence supports PSRAM decoupling and FIFO rotation, and operator K4 listening to the exact ordered concatenation found no obvious gap, corruption, or repetition across all 23 corrected-run boundaries; exact sample-level F8 proof remains open |
 | B8 | Sections 1, 13 | Implemented by absence of DSP |
 | C1, C5 | Sections 1, 4, 13 | Implemented uncompressed first proof |
@@ -1360,7 +1369,7 @@ requirements.
 | E4, E5, E7 | Sections 4, 5, 8, 9 | The corrected 24-segment run supplies supporting concurrent-upload and ordered-delivery evidence for E5/E7; E4's source presentation/capture isolation is implemented but induced-outage behavior remains unverified, and K8 is deferred |
 | E9 | Sections 3, 4, 5, 8, 11 | File retention/retry and exact-identity persistent `Upload error` are implemented for retryable SHA/file/client/HTTP/ACK failures after the connected Wi-Fi gate; pure offline waits do not latch, and fault injection plus physical persistence/clear behavior remain unverified |
 | E6 | Sections 2, 6 | Implemented HTTP POST only |
-| E8 | Sections 4, 5, 11, 12 | Historical run `esp32s3-dev-130129668` passed for its earlier firmware; the later `7c683ae` run failed 0/12 after first-attempt socket-write inflation. The new label comparison is implemented/unverified and is neither a root-cause nor fix claim |
+| E8 | Sections 4, 5, 11, 12 | Historical run `esp32s3-dev-130129668` passed for its earlier firmware; the later `7c683ae` run passed 0 of 12 full segments after first-attempt socket-write inflation. The new label comparison is implemented/unverified and is neither a root-cause nor fix claim |
 | E10 | Sections 2, 10 | Same-LAN HTTP implemented; public use requires HTTPS |
 | F1 | Sections 4, 6, 8, 12 | Partial/unverified; the latest run retained and cleanup-gated exact indexes 1 through 13 through storage exhaustion, but the panic-reboot readability result leaves power-loss durability incomplete |
 | F2 | Sections 6, 8, 12 | Implemented WAV-first acknowledgment-driven cleanup; the latest run cleanup-completed exact indexes 1 through 13, while cleanup-failure retry remains physically untested |
