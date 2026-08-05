@@ -5,6 +5,13 @@
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 
+typedef enum {
+    WIFI_MANAGER_STATUS_CONNECTING,
+    WIFI_MANAGER_STATUS_CONNECTED,
+    WIFI_MANAGER_STATUS_OFFLINE,
+} wifi_manager_status_t;
+
 esp_err_t wifi_manager_start(void);
 bool wifi_manager_is_connected(void);
+wifi_manager_status_t wifi_manager_get_status(void);
 esp_err_t wifi_manager_wait_connected(TickType_t timeout_ticks);

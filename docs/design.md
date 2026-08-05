@@ -1,7 +1,7 @@
 # ESP32 Device-to-Cloud Audio Demo Design
 
 > **Status:** v1 · Partially implemented
-> **Date:** 2026-08-03
+> **Date:** 2026-08-04
 > **Role:** This document describes how the agreed demo contract in
 > [spec.md](spec.md) is or will be implemented. It does not redefine that
 > contract. Proposed changes are agreed first in [idea.md](idea.md), promoted
@@ -136,16 +136,70 @@ without issuing Start or Stop.
 
 ### Current implementation
 
-**Partial.** The LVGL interface has only Start and Stop, shows a Recording
-duration, and retains the 10-second display sleep plus double-tap wake behavior.
-It does not expose Wi-Fi state or uploaded/pending counts. It enters `Ready`
-before deferred Wi-Fi startup, enables Start without checking connectivity, and
-returns its internal state to `Ready` as soon as Stop finalizes the active
-file. It therefore lacks the required `Stopped · uploading N`, `Stopped ·
-finalizing`, and `Complete · N segments uploaded` progression. Uploader
-failures are logged and counted but never reported to LVGL, and LVGL does not
-yet consume the lifecycle cleanup event, so the required orthogonal `Upload
-error` presentation and G7/G9 completion gate are also missing.
+**Implemented / Unverified.** The LVGL interface has only Start and Stop and
+retains the 10-second display sleep plus double-tap wake behavior. An
+independent Wi-Fi label shows `Connecting`, `Connected`, or `Offline`; the
+existing 200 ms LVGL timer pulls the synchronized Wi-Fi status and one
+recorder-owned lifecycle snapshot. Network, writer, uploader, and cleanup
+contexts update synchronized non-LVGL facts only. The timer and button
+callbacks perform no FATFS scan, filesystem finalization, Wi-Fi wait, or HTTP
+work. Before recorder runtime initialization completes, snapshot reads return
+an all-zero disabled state without touching recorder synchronization. The
+runtime-ready flag is published under the initialization spinlock only after
+the mutexes and writer task succeed, and those objects remain stable once it is
+true.
+
+The app state now distinguishes initial `Ready`, record-starting, `Recording`,
+record-stopping, and stopped lifecycle state. Start is visually available only
+when the recorder is initialized, Wi-Fi has an IP, recording is inactive, the
+cached namespace state is known clear, and the lifecycle is either the initial
+pre-session state or the prior session's cleanup-gated Complete state. Both the
+click callback and priority-4 command task re-check those facts, and the
+recorder's existing authoritative artifact/reservation scan and active-file
+open remain the final defense. Stop is sent through the existing command queue,
+so its writer drain and finalization run in `app_cmd`, not LVGL. The capture
+task continues admitting PCM while that command is pending; the recorder mutex
+inside Stop remains the exact F8 admission boundary.
+
+The snapshot reports current-session finalized, matching-ACKed, and pending
+counts; the exact current-session segment targeted by the sequential uploader;
+stopped state; cached namespace/cleanup truth; and an identity-bound
+upload-error latch. The screen shows `Stopped · uploading N` while matching
+ACKs remain, `Stopped · finalizing` at zero pending while any
+artifact/reservation remains, and `Complete · N segments uploaded` only after
+the stopped-session and namespace gates both pass. Session-level Complete
+permits a later Start when Wi-Fi is connected, but it is not the A2 overall
+demo-completion claim.
+
+The three user-facing numbers intentionally have different meanings:
+`Recording · uploading segment N` uses the finalized current-session segment
+index presently targeted by the sequential uploader, never the active WAV
+index; `Stopped · uploading N` uses the count still awaiting matching ACK; and
+`Complete · N segments uploaded` uses the equal matching-ACK/finalized total.
+The uploader publishes that exact run/index only after its authoritative
+reservation succeeds, retains it through retry delay, and clears it on that
+segment's matching ACK before cleanup or when reservation validation abandons
+the target. The separate count line always displays current-session `Uploaded`
+matching ACKs and `Pending = finalized - matching ACKed`; pending excludes
+cleanup-only work.
+
+Recovery ACKs from an older run do not alter the displayed current-session
+counts. Before any new session, a recovered or ambiguous namespace is shown
+conservatively as `Stopped · finalizing` with current-session counts at zero;
+Start remains disabled until the existing recovery owner makes the
+authoritative namespace clear. This avoids inventing a global backlog count or
+claiming initial Ready/Complete for artifacts whose run is not the current UI
+session.
+
+Once the selected/reserved segment's Wi-Fi wait succeeds, any retryable SHA,
+WAV reopen/read, HTTP-client initialization/open/write/status/read, or ACK
+validation failure latches `Upload error` to its exact run ID and segment
+index. A pure disconnected Wi-Fi wait does not raise it. Reconnect, retry
+start, Stop, refresh, sleep/wake, and unrelated ACKs do not clear it; the same
+run/index matching ACK clears it before cleanup, so cleanup failure remains
+`Stopped · finalizing` without being represented as another POST. These source
+paths compile, but the complete UI lifecycle and failure transitions have not
+yet been exercised on the physical board.
 
 ## 4. Audio capture and segment lifecycle
 
@@ -348,11 +402,20 @@ demo-complete claim.
 
 ### Current implementation
 
-`wifi_manager` uses `WIFI_MODE_STA` and ESP-IDF Wi-Fi/IP events. Disconnects
-schedule reconnect attempts with exponential delays from 1 to 30 seconds. The
-application starts networking in a deferred priority-3 task after the UI is
-already Ready, so required Start gating and connection presentation are still
-missing.
+`wifi_manager` uses `WIFI_MODE_STA` and ESP-IDF Wi-Fi/IP events. Its
+synchronized UI status begins `Connecting`, becomes `Connected` only on
+`IP_EVENT_STA_GOT_IP`, and becomes `Offline` after incomplete configuration,
+startup/connect failure, or disconnection. Disconnects schedule reconnect
+attempts with exponential delays from 1 to 30 seconds, while the public status
+remains Offline until another IP event. The application still starts networking
+in the existing deferred priority-3 task, but initial Ready presentation and
+Start remain gated until Connected. Connectivity loss changes presentation and
+Start availability without changing recorder admission or stopping capture.
+Publication order is conservative for Start gating: GOT_IP sets the
+authoritative connected event bit before exposing `Connected`, while disconnect
+exposes `Offline` before clearing that bit. The UI-facing state therefore never
+claims Connected before IP acquisition and fails Start closed as disconnect is
+published.
 
 The uploader is one priority-3 task with an eight-entry in-memory queue used
 only as a wake hint. It waits up to 15 seconds for Wi-Fi, uses a 30-second HTTP
@@ -370,6 +433,22 @@ when canonical metadata is absent and the WAV passes the same validation.
 Invalid or ambiguous combinations are retained and reported rather than
 deleted. The scan continues to select that lowest problematic index, blocking
 higher indexes as well as a new Start until the problem is resolved.
+
+The uploader now also publishes only bounded lifecycle facts under the
+recorder mutex. Current-run finalized and matching-ACK counts retain their
+existing semantics, so `pending = finalized - matching ACKed` and excludes
+cleanup-only work. After reservation succeeds, the current-run uploader target
+identity remains published across retries and is never inferred from or set to
+the active WAV. Once the Wi-Fi wait succeeds, any retryable SHA, file,
+HTTP-client, request/response, or ACK-validation failure latches that exact
+run/index for the UI; a Wi-Fi wait that expires while disconnected does not.
+Matching-ACK handling clears only that same error and uploader-target identity,
+then cleanup retains the existing reservation until WAV/sidecar removal and an
+authoritative namespace inspection succeed. The namespace result is cached for
+the UI; no display context scans storage. Authoritative namespace scans and
+cleanup mutation are serialized under the storage mutex through their short
+recorder-cache publication, so an older Stop scan cannot overwrite a newer
+final-cleanup result.
 
 Each selected uploader attempt now emits one bounded aggregate diagnostic
 record:
@@ -824,15 +903,15 @@ demo.
 
 | Event | Required behavior | Current status |
 | --- | --- | --- |
-| Brief Wi-Fi loss | Keep recording; retain and later drain closed segments. | Retry path implemented; physical K8 test unverified. |
-| HTTP or ACK failure | Preserve WAV/metadata and retry sequentially. | Implemented with a 5-second retry delay; canonical metadata is not rewritten. Physical failure testing is unverified. |
+| Brief Wi-Fi loss | Keep recording; retain and later drain closed segments. | Retry and Offline/local-recording presentation implemented; physical E4/K8 behavior remains unverified and K8 is deferred. |
+| Connected upload-work or ACK failure | Preserve WAV/metadata and retry sequentially; latch the identity-bound nonterminal UI error until its matching ACK. | Implemented from SHA/file/client/HTTP/ACK work after the Wi-Fi gate, with a 5-second retry delay; canonical metadata is not rewritten, pure offline waits do not latch the UI error, and physical G5/E9 failure testing is unverified. |
 | Upload queue full | Preserve closed data for the authoritative lowest-index filesystem scan. | Implemented; the queue is only a wake hint, the overflow counter is incremented, and the overflow event is logged. |
 | Finalized segment awaiting ACK/cleanup | Retain its WAV and complete metadata until a matching ACK; then retry acknowledgment-driven cleanup until every artifact and reservation is gone. | **Partial / Unverified (F1).** Source retention and cleanup gating exist, and the normal FATFS run physically acknowledgment-cleaned all 21 segments. The failed panic-reboot run retained segment 1 by name but could not read it fully, so filesystem/power-loss durability is not established. |
 | Matching ACK | Delete the acknowledged WAV and sidecars to release storage, then release the reservation. | **Implemented (F2).** WAV-first cleanup retries without another POST if any deletion fails. |
 | Reboot with closed segments | Resume from persisted metadata after Wi-Fi returns. | **Partial / Unverified.** Canonical recovery and valid temporary-sidecar promotion exist, but the panic reboot in `esp32s3-dev-225302680` left FATFS reporting zero free space and segment 1 failing full-file SHA. Filesystem-wide power-loss corruption recovery is unresolved. |
 | Power loss with active segment | Recovery is not required for this demo. | The active WAV is outside closed-segment durability, has no finalized metadata, and is never uploaded as-is. |
 | Storage reserve or PSRAM ring exhausted | Stop capture and show a visible error; never reduce quality, overwrite buffered PCM, or delete older audio. | **Implemented / Unverified (F6).** Admission closes, the first error is latched, valid published blocks drain/finalize in order where storage remains usable, and the UI enters `Storage error`; physical behavior is unverified. |
-| Stop with pending files | End session recording at the F8 lock boundary; continue discard-only I2S draining and pending uploads; show stopped until the G7 cleanup gate passes. | Recorder boundary/upload continuation implemented; UI progression missing. |
+| Stop with pending files | End session recording at the F8 lock boundary; continue discard-only I2S draining and pending uploads; show stopped until the G7 cleanup gate passes. | Recorder boundary/upload continuation and uploading/finalizing/Complete UI progression are implemented; physical G6/G7 evidence is unverified. |
 
 Ring-full and asynchronous writer failures use the same coordinated terminal
 path as Stop rather than the old destructive abort. Ring full never overwrites
@@ -877,13 +956,17 @@ the hardware outage run passes.
 ### Session and storage safety
 
 Local filenames use only the segment index and reset to 1 for every run. The UI
-still presents Start before it can display the required Complete state, but the
-recorder now rejects that command while any recognized WAV, canonical or
-temporary metadata, or upload/cleanup reservation remains. Once ACK cleanup
-has removed every artifact, a later Start may reuse index 1. This provides the
-required second-session namespace gate in source without another persistence
-service. Its physical behavior, including rejection during transport and local
-cleanup followed by a successful later Start, remains unverified for G9.
+now keeps Start unavailable after Stop until the recorder snapshot reports the
+stopped session Complete, and the callback plus command task re-check that
+lifecycle, Wi-Fi, and cached namespace state. The recorder still performs its
+authoritative directory/reservation check and rejects Start while any
+recognized WAV, canonical or temporary metadata, or upload/cleanup reservation
+remains. Once matching-ACK cleanup has removed every artifact, a later Start
+may reuse index 1 and receives fresh current-session counters. This provides
+the required second-session namespace gate in source without another
+persistence service. Its physical behavior, including rejection during
+transport and local cleanup followed by a successful later Start, remains
+unverified for G9.
 
 The current run ID combines the configured device ID with boot-relative timer
 time. It distinguishes normal Starts within one boot, but it does not guarantee
@@ -925,7 +1008,7 @@ in the verification evidence; it is not exempt as tooling-only work.
 | I2S read and PSRAM publication | `audio_capture` | 7 | Highest application-controlled priority; drains I2S and publishes one complete block through the short admission boundary. |
 | Rendering, timers, and touch dispatch | `lvgl` | 6 | ESP LVGL adapter worker. |
 | FATFS append, rotation, and in-session finalization | `audio_writer` | 5 | Sole PSRAM-ring consumer and active-WAV writer. |
-| Start command and recorder initialization | `app_cmd` | 4 | Keeps storage setup out of the LVGL click callback. |
+| Start/Stop commands and recorder initialization/finalization | `app_cmd` | 4 | Keeps namespace scans, storage setup, writer drain, and finalization out of LVGL callbacks. |
 | Sequential upload | `seg_upload` | 3 | Hashes and sends closed WAVs only. |
 | Application network orchestration | `defer_net`, `wifi_retry` | 3 | Starts Wi-Fi/recovery and schedules reconnect attempts. |
 
@@ -941,6 +1024,29 @@ candidate before it reads the WAV, so an active path cannot become
 upload-eligible during hashing or transport. Neither the recorder mutex nor
 storage mutex is held during PCM writes, filesystem syncing/validation,
 hashing, Wi-Fi waits, or HTTP.
+
+When namespace truth must be published, storage is the outer lock and the
+recorder mutex is acquired only after FATFS scanning or deletion finishes. The
+short cache update completes before releasing storage, then releases the
+recorder mutex first. No path acquires storage while already holding the
+recorder mutex. This serializes Stop, initialization, zero-data finalization,
+and matching-ACK cleanup cache publications without holding the recorder mutex
+during FATFS work or cleanup retry delay.
+
+The 200 ms LVGL refresh takes one internally consistent recorder snapshot under
+the recorder mutex after taking and releasing the independent app-state mutex;
+it never holds those locks together. Before the monotonic runtime-ready flag is
+observed under the initialization spinlock, that API returns a zeroed snapshot
+without reading, taking, or giving a recorder mutex that may still be under
+construction or failure cleanup. Wi-Fi status is a separate short critical
+snapshot whose connect/disconnect publication order is conservative for Start
+gating. Filesystem contexts cache namespace truth only after their authoritative
+artifact/reservation work, and LVGL consumes that cache without acquiring the
+storage mutex. Error clear and current-session ACK-count update occur in the
+same recorder critical section, so an unrelated ACK cannot clear the latched
+run/index. Button callbacks use only short snapshots plus a nonblocking queue
+send; `app_cmd` repeats eligibility checks before Start and the recorder repeats
+the authoritative namespace gate.
 
 Storage and the audio codec/I2S path initialize first. Firmware then allocates
 the exact 4 MiB ring from PSRAM and creates `audio_writer` before the Start
@@ -1045,7 +1151,8 @@ The quick smoke run records about 65 seconds and should produce six nominal
 full segments plus one partial. It is a setup check, not the entire proof. The
 primary normal-Wi-Fi run covers K1-K7 plus K9. A separate secondary outage run
 covers K8, and targeted checks supply any A1-J5 evidence not established by
-those runs. Neither run alone completes the demo.
+those runs. K8 is explicitly deferred for the current UI implementation step;
+it was not run and has not passed. Neither run alone completes the demo.
 
 Evidence should include the run ID, receiver `summary.json`, ordered WAV files,
 timestamped device lifecycle records, observed UI counts and states, timing,
@@ -1063,7 +1170,7 @@ reservations at run start. Use these reproducible procedures:
 | --- | --- |
 | B5 | Inspect the live task list and startup log: capture is priority 7, the PSRAM writer is priority 5, capture remains strictly above every application-controlled display, command, network-orchestration, and upload task, and I2S plus the exact 4 MiB PSRAM ring, recorder synchronization, writer, and capture task initialize before uploader/network startup. During concurrent display, rotation, and upload load, observe no I2S read, ring allocation/publication, writer, recorder, or capture-task failure. The terminal same-run metadata/summary must report `local_gap_count == 0` and `storage_overflow_count == 0`; repeat the K4 and K5 checks under that load. |
 | E8 | For each nominal full segment in the normal-Wi-Fi run, pair the same-run/index `segment_event=finalized` and `segment_event=acked` records. Subtract their `event_monotonic_ms` values; every finalize-to-matching-ACK interval is less than 10 seconds. Preserve the matching writer-segment and uploader-attempt aggregate records to identify which existing stages consumed the interval; those records diagnose but do not replace the pass condition. With the 16,384-byte internal uploader buffer, exercise SHA, POST, matching ACK, and cleanup; require every emitted task-lifetime `uploader_task_min_free_stack_bytes` minimum to remain at least 2,048 bytes, record allocation success and the existing internal-heap diagnostics without imposing a new heap threshold, and retain the same ordering, retry, and cleanup evidence. |
-| G5 / E9 | While Wi-Fi remains connected and capture continues, force one retryable HTTP or mismatched-ACK failure for a known segment. Its WAV and canonical sidecar remain, its pending count stays nonzero, and `Upload error` appears without leaving the current lifecycle state. The indicator remains through retries and clears only when that same segment receives its matching ACK. The current UI is expected to fail until the deferred UI phase. |
+| G5 / E9 | While Wi-Fi remains connected and capture continues, inject representative retryable failures after the Wi-Fi gate: SHA/WAV access, HTTP-client initialization/open/write/status/read, and mismatched ACK. For each, the WAV and canonical sidecar remain, the pending count stays nonzero, and `Upload error` appears without leaving the current lifecycle state. Record the bound run/index; reconnect, retry start, Stop, refresh, sleep/wake, and an unrelated ACK must not clear it. The same run/index matching ACK must clear it before cleanup, and a pure disconnected Wi-Fi wait must not raise it. The source path is implemented; this fault-injection procedure remains physically unverified. |
 | F7 | Before K8, use the boot `esp_vfs_fat_info()` record to verify usable free space is at least 5,210,464 bytes and inspect that no segment artifacts or reservations pre-exist. Raw partition size is not a pass condition; K8 is the deciding live capacity test. |
 | K1 | In the primary run, the same-run `session_event=stop_boundary` reports `session_duration_ms >= 120000`, with no intervening session stop or restart. |
 | K2 | Read terminal `finalized=T` from the same-run `session_event=stopped` record and require `T >= 1`. Same-run `segment_event=finalized` records must contain each index `1..T` exactly once. Receiver WAVs, per-segment summaries, and `summary.json` must independently describe exactly `1..T`, with matching received count, first/last indexes, and zero missing or duplicate indexes. |
@@ -1100,9 +1207,11 @@ N` while ACKs remain. When an ACK reduces `pending_count` to zero but artifacts
 or a reservation remain, require `Stopped · finalizing`, not Complete. Only
 after the matching `segment_event=segment_cleanup_complete` and an empty
 artifact/reservation inspection may `Complete · N segments uploaded` and Start
-become available. Finally start the next session successfully. The current UI
-cannot yet pass this check because its uploading/finalizing/Complete, count,
-and Start-gating progression remains partial.
+become available. Repeat once with Wi-Fi lost after Complete and require the
+lifecycle to remain Complete while Start stays disabled. Reconnect, start the
+next session successfully, and require fresh zeroed current-session counts with
+no stale upload-error latch. The source progression is implemented; this board
+procedure remains unverified.
 
 K1-K9 are necessary but are not sufficient by themselves. No software-only
 result can mark the demo Complete: every A1-J5 requirement needs its applicable
@@ -1115,7 +1224,7 @@ evidence and every K1-K9 condition needs physical-board evidence.
 | Board, display, microphone/I2S, wear-levelled FATFS initialization | **Implemented / Unverified** | Corrected run `esp32s3-dev-130129668` mounted the full `7,237,632`-byte usable volume and completed `239.569 s` of microphone/Wi-Fi operation without panic or reboot. Display K9, failure, and reboot behavior still need targeted board evidence. |
 | PSRAM ring and writer startup | **Implemented / Unverified** | The corrected run exercised the 4 MiB ring and priority-5 writer across 24 segments with a 22-slot maximum high-water and no allocation or writer failure; the complete live-task inspection remains unrecorded. |
 | PCM WAV creation, Stop boundary, and nominal 10-second rotation | **Implemented / Unverified** | The corrected run produced twenty-three 10.048-second/643,072-byte full segments plus one 8.448-second/540,672-byte final partial with a 17 ms receiver/session duration difference. Exact lossless K4 boundary listening passed with no findings; exact sample-level F8 behavior remains unverified. |
-| STA Wi-Fi and reconnect | **Implemented / Partial** | Event-driven connection exists; UI starts Ready before connection and Start is not gated. |
+| STA Wi-Fi, status, and Start gate | **Implemented / Unverified** | Event-driven connection and reconnect expose Connecting/Connected/Offline; the 200 ms UI refresh and both Start command layers require Connected. The new UI firmware has no physical E3/G3 evidence. |
 | Capture priority / B5 | **Implemented / Unverified** | The corrected run completed concurrent capture, writes, current-buffer uploads, UI activity, and cleanup with zero reported I2S/publication/write/allocation failures and zero terminal gap/overflow counters; K5 and K4 passed. The full live-task inspection and combined loaded live-task/K4 final procedure remain unrecorded, so complete B5 stays open. |
 | Storage/ring failure / F6 | **Implemented / Unverified** | Ring full and asynchronous writer failures latch the first result, close admission, coordinate drain/finalization where valid, preserve finalized audio, avoid unfinished enqueue, and surface `Storage error`; board fault behavior is unverified. |
 | Sequential upload and closed-file isolation | **Implemented / Unverified** | One worker delivered and cleaned all 24 corrected-run segments exactly once and in index order while capture continued. Targeted active/unfinished-file exclusion and failure/retry evidence remain unverified. |
@@ -1124,17 +1233,17 @@ evidence and every K1-K9 condition needs physical-board evidence.
 | ACK-driven deletion / F2 | **Implemented** | Matching ACK invokes WAV-first sidecar cleanup; the corrected run emitted 24 ordered cleanup-complete events. Cleanup-failure retry without reposting remains statically implemented but physically untested. |
 | Retry metadata and interrupted commit recovery | **Implemented / Unverified** | Canonical metadata is write-once, retries update RAM/headers, and a valid temporary sidecar can be promoted; failure/reboot behavior needs physical proof. |
 | Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | Scanning/recovery and non-formatting mount failure exist, but the failed FATFS run reported zero free space and an unreadable retained WAV after panic reboot. The exact corruption mechanism and filesystem-wide recovery remain unresolved. |
-| Sixty-second outage capacity / F7 | **Partial / Unverified** | The checkpoint's empty FATFS reported `7,237,632` usable free bytes, passing the `5,210,464`-byte K8 precondition. The 60-second outage/catch-up run itself was not performed. |
-| Lifecycle evidence | **Implemented / Unverified** | The corrected run passed E8 and K1-K7 plus the uploader stack gate. K9 was not established, K8 was not performed, wider normative and durability gaps remain, and the demo is incomplete. |
+| Sixty-second outage capacity / F7 | **Partial / Unverified** | The checkpoint's empty FATFS reported `7,237,632` usable free bytes, passing the `5,210,464`-byte K8 precondition. The 60-second outage/catch-up run is explicitly deferred and was not performed. |
+| Lifecycle evidence | **Implemented / Unverified** | The prior corrected run passed E8 and K1-K7 plus the uploader stack gate, but it is not physical verification of this UI firmware. K9 was not established, K8 is deferred/unverified, wider normative and durability gaps remain, and the demo is incomplete. |
 | Minimal receiver | **Implemented** | Route, fail-closed token validation, idempotence, artifacts, summaries, conflict handling, and the injective/path-safe run-directory mapping with exact identity and length checks are receiver-tested. |
 | Start/Stop-only interface | **Implemented** | No Play or local playback path remains. |
-| Wi-Fi status and upload counts | **Partial** | Recorder counters exist, but the UI does not show Wi-Fi, uploaded, or pending values. |
-| Upload error status | **Partial** | The uploader retries and counts failures, but the UI receives no failure status. |
-| Post-Stop progression / G6/G7 | **Partial** | Session recording stops at the lock boundary and uploads/cleanup continue, but the UI returns to Ready without `Stopped · uploading N`, `Stopped · finalizing`, cleanup-gated Complete, or a physical G7 check. |
-| Second-session storage safety / G9 | **Partial / Unverified** | The recorder rejects Start until all artifacts/reservations clear, but the UI still enables it early and no physical rejection/cleanup/restart evidence is recorded. |
+| Wi-Fi status and upload counts | **Implemented / Unverified** | The independent Wi-Fi label and current-session matching-ACK/pending counts compile; recovery ACKs remain excluded. E3/G3/G5 presentation needs board evidence. |
+| Upload error status | **Implemented / Unverified** | Retryable SHA/file/client/HTTP/ACK failures after the connected Wi-Fi gate latch exact run/index, pure offline waits do not latch, and only the same matching ACK clears before cleanup. G5/E9 fault injection is unrun. |
+| Post-Stop progression / G6/G7 | **Implemented / Unverified** | Stop runs outside LVGL; pending ACKs show uploading, zero pending with namespace work shows finalizing, and stopped plus authoritative namespace-clear shows session Complete. Physical transition/cleanup-failure evidence is unrun. |
+| Second-session storage safety / G9 | **Implemented / Unverified** | UI callback, command task, and recorder backend gate Start through prior Complete and authoritative namespace clearance; physical reject-cleanup-reconnect-second-Start evidence is unrun. |
 | Firmware run identity / H2 | **Partial** | The boot-relative run ID distinguishes Starts within one boot but is not guaranteed unique across reboot. |
 | Receiver run namespace / H3 | **Implemented** | Canonical lowercase IDs remain compatible; every other accepted exact UTF-8 ID has a disjoint hex directory, with alias/path/case tests. |
-| Completion UI | **Partial** | The UI still lacks pending/finalizing/Complete progression and cleanup-driven Start gating. |
+| Completion UI | **Implemented / Unverified** | The lifecycle snapshot and 200 ms LVGL rendering provide cleanup-gated session Complete without treating it as A2 demo completion; the new UI firmware is not board-verified. |
 | Configuration and secret handling | **Partial** | Receiver token enforcement fails closed and local `sdkconfig` is ignored, but the configured SSID is currently logged. |
 | Display sleep and double-tap wake | **Implemented / Unverified** | Code preserves session state, but K9 has no physical evidence. |
 | A1-J5 plus K1-K9 completion gate | **Partial / Unverified** | Normative gaps remain and no complete physical-board K evidence set is recorded; the demo must not be declared complete. |
@@ -1160,7 +1269,7 @@ requirements.
 
 | IDs | Primary design location | Current status |
 | --- | --- | --- |
-| A1, A2 | Sections 2, 3, 11 | Required flow implemented in part; end-to-end proof unverified |
+| A1, A2 | Sections 2, 3, 11 | Explicit Start/Stop and session-level lifecycle are implemented; session Complete is not overall demo completion, and end-to-end proof remains incomplete |
 | A3, A5 | Sections 1, 13 | Implemented as scope guardrails |
 | A4 | Sections 1, 2, 11 | Supported board completed the corrected FATFS capture/upload run; remaining acceptance evidence is incomplete |
 | B1, B3, B4 | Sections 4, 11 | Exact lossless concatenation of the 24 corrected-run WAVs passed K4 listening across all 23 boundaries with no findings; the current stereo PCM path remains |
@@ -1175,9 +1284,9 @@ requirements.
 | D4 | Sections 4, 5, 9 | Closed-only durability, strict validation, and reservations implemented; physical active/unfinished-WAV exclusion unverified |
 | D6 | Sections 4, 6, 8 | Corrected-run Stop physically produced and delivered a nonempty 8.448-second/540,672-byte final partial; exact sample-level admission-boundary evidence remains incomplete |
 | E1, E2 | Sections 5, 10 | Implemented STA auto-connect configuration |
-| E3 | Sections 3, 12 | Partial; Start gating is missing |
-| E4, E5, E7 | Sections 4, 5, 8, 9 | The corrected 24-segment run supplies supporting concurrent-upload and ordered-delivery evidence for E5/E7; E4's induced brief-outage behavior remains unverified, and this run does not independently close the wider requirements |
-| E9 | Sections 3, 4, 5, 8, 11 | File retention/retry is implemented; the required persistent orthogonal `Upload error` UI and physical failure procedure remain partial/unverified |
+| E3 | Sections 3, 5, 12 | Implemented/unverified; initial and callback/command Start gates require the synchronized Connected status, but the new firmware needs physical evidence |
+| E4, E5, E7 | Sections 4, 5, 8, 9 | The corrected 24-segment run supplies supporting concurrent-upload and ordered-delivery evidence for E5/E7; E4's source presentation/capture isolation is implemented but induced-outage behavior remains unverified, and K8 is deferred |
+| E9 | Sections 3, 4, 5, 8, 11 | File retention/retry and exact-identity persistent `Upload error` are implemented for retryable SHA/file/client/HTTP/ACK failures after the connected Wi-Fi gate; pure offline waits do not latch, and fault injection plus physical persistence/clear behavior remain unverified |
 | E6 | Sections 2, 6 | Implemented HTTP POST only |
 | E8 | Sections 4, 5, 11, 12 | Implemented and physically passed in corrected run `esp32s3-dev-130129668`: all 23 full segments were below 10 seconds at `4.821 / 7.099696 / 8.123 s` min/mean/max; the 1.877-second worst-case margin is not a repeatability claim |
 | E10 | Sections 2, 10 | Same-LAN HTTP implemented; public use requires HTTPS |
@@ -1187,12 +1296,12 @@ requirements.
 | F4 | Section 8 | Intentional demo limitation |
 | F5 | Sections 4, 5, 8, 12 | Partial/unverified; reservations, Start gating, and ambiguous-artifact preservation prevent silent reuse, but observed post-panic FATFS corruption and physical preservation evidence remain |
 | F6 | Sections 8, 12 | Implemented/unverified; ring/storage failure closes admission, preserves earlier finalized audio and buffered ownership, avoids unfinished enqueue/destructive abort, and surfaces `Storage error`; physical behavior is unverified |
-| F7 | Sections 8, 11, 12 | Partial/unverified; the FATFS boot usable-space precondition passed at 7,237,632 bytes, but K8's 60-second outage/catch-up run remains |
-| F8 | Sections 3, 4, 8 | Exact mutex-protected PSRAM publication boundary, writer drain, and discard-only continuous I2S are implemented; Stop/final-partial timing has physical support, while exact sample and UI progression evidence remains incomplete |
+| F7 | Sections 8, 11, 12 | Partial/unverified; the FATFS boot usable-space precondition passed at 7,237,632 bytes, but K8's 60-second outage/catch-up run is deferred and remains unrun |
+| F8 | Sections 3, 4, 8 | Exact mutex-protected PSRAM publication boundary, writer drain, discard-only I2S, and non-LVGL Stop command path are implemented; Stop/final-partial timing has physical support, while exact sample evidence remains incomplete |
 | G1, G2 | Sections 3, 12 | Implemented Start/Stop only; playback absent |
-| G3, G5, G6, G7 | Sections 3, 11, 12 | Required uploading/finalizing/Complete lifecycle and orthogonal Upload-error behavior are decision-complete; UI implementation and physical evidence are missing |
+| G3, G5, G6, G7 | Sections 3, 5, 11, 12 | Wi-Fi status, current-session counts, exact finalized uploader-target index, identity-bound Upload error, and cleanup-gated uploading/finalizing/Complete lifecycle are implemented; physical UI and fault evidence are missing |
 | G4, G8 | Sections 3, 12 | Implemented in code; display behavior unverified physically |
-| G9 | Sections 3, 8, 11, 12 | Partial/unverified; recorder gate exists, but UI gating and physical reject-cleanup-restart evidence are missing |
+| G9 | Sections 3, 8, 11, 12 | Implemented/unverified through UI, command, and authoritative recorder gates; physical reject-cleanup-reconnect-restart evidence is missing |
 | H1, H7, H8, H9 | Sections 1, 7 | Implemented minimal one-device receiver scope |
 | H2 | Sections 4, 8, 12 | Partial; boot-relative firmware identity is unique only within one boot |
 | H3 | Sections 6, 7, 11, 12 | Segment indexing and injective path-safe receiver run namespaces are implemented/tested; H2's firmware identity gap is separate |
@@ -1200,11 +1309,11 @@ requirements.
 | I1, I2 | Section 10 | Implemented local ESP-IDF configuration; no provisioning UI |
 | I3 | Sections 10, 12 | Partial; tokens are fail-closed and not logged, but the configured SSID is logged |
 | I4 | Sections 6, 10, 11 | Implemented demo-token boundary with fail-closed receiver tests |
-| I5, I6 | Sections 3, 4, 8 | Corrected-run Stop/final-partial delivery has physical support, and the operator observed Recording immediately before Stop and Stopped only afterward; exact publication-boundary and repeatable UI evidence remain incomplete |
+| I5, I6 | Sections 3, 4, 8 | Explicit Start/Stop plus awake Recording/local-recording presentation are implemented; corrected-run Stop/final-partial delivery has physical support, while exact publication-boundary and new-UI evidence remain incomplete |
 | I7, I8 | Sections 7, 10 | Implemented raw-audio/manual-retention demo boundary |
 | J1, J2, J3, J5 | Sections 1, 5, 9, 13 | Fixed scope constraints; measured uploader throughput justified only one bounded 16,384-byte internal task-lifetime buffer, and corrected-run stack/heap diagnostics support that choice without authorizing broader battery, Bluetooth, memory, or power optimization |
 | J4 | Sections 5, 11 | The corrected run supplies supporting physical evidence for microphone capture, normal Wi-Fi, and concurrent upload; wider hardware acceptance remains incomplete |
 | K1, K2, K3, K4 | Section 11 | Corrected run `esp32s3-dev-130129668` passed K1 at 239.569 seconds, K2 with exact indexes 1..24, K3 with a 17 ms duration difference, and K4 across all 23 exact lossless boundaries with no findings |
 | K5, K6, K7 | Sections 5, 8, 11 | The corrected run passed K5 with 23 pre-Stop ACKs plus the operator's Recording-to-Stopped observation, K6 with peak pending 1 and zero 2.370 seconds after Stop, and K7 with the 8.448-second final partial ACKed 2.370 seconds after Stop |
-| K8 | Sections 5, 8, 11, 12 | The usable-space precondition passed at 7,237,632 bytes; the separate 60-second outage/catch-up run remains unverified |
-| K9 | Sections 3, 11, 12 | Wake path exists and a 200 ms count/state verification procedure is defined; physical evidence is unverified |
+| K8 | Sections 5, 8, 11, 12 | The usable-space precondition passed at 7,237,632 bytes; the separate 60-second outage/catch-up run is explicitly deferred, unrun, and unverified |
+| K9 | Sections 3, 11, 12 | Wake path and synchronized 200 ms current-session state/count refresh are implemented; physical sleep/double-tap/count evidence is unverified |

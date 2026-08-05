@@ -29,6 +29,15 @@ static TaskHandle_t reconnect_task_handle;
 static uint32_t reconnect_attempt;
 static bool wifi_started;
 static bool wifi_configured;
+static portMUX_TYPE wifi_status_spinlock = portMUX_INITIALIZER_UNLOCKED;
+static wifi_manager_status_t wifi_status = WIFI_MANAGER_STATUS_CONNECTING;
+
+static void wifi_status_set(wifi_manager_status_t status)
+{
+    taskENTER_CRITICAL(&wifi_status_spinlock);
+    wifi_status = status;
+    taskEXIT_CRITICAL(&wifi_status_spinlock);
+}
 
 static bool wifi_credentials_available(void)
 {
@@ -99,8 +108,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START)
     {
         xEventGroupSetBits(wifi_event_group, WIFI_STARTED_BIT);
+        wifi_status_set(WIFI_MANAGER_STATUS_CONNECTING);
         if (!wifi_configured)
         {
+            wifi_status_set(WIFI_MANAGER_STATUS_OFFLINE);
             ESP_LOGW(TAG, "Wi-Fi credentials are incomplete; station interface started without connecting");
             return;
         }
@@ -109,12 +120,14 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
         esp_err_t ret = esp_wifi_connect();
         if (ret != ESP_OK)
         {
+            wifi_status_set(WIFI_MANAGER_STATUS_OFFLINE);
             ESP_LOGW(TAG, "Wi-Fi connect request failed: %s", esp_err_to_name(ret));
             schedule_reconnect();
         }
     }
     else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
     {
+        wifi_status_set(WIFI_MANAGER_STATUS_OFFLINE);
         xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
         ESP_LOGW(TAG, "Wi-Fi disconnected");
         schedule_reconnect();
@@ -124,6 +137,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         reconnect_attempt = 0;
         xEventGroupSetBits(wifi_event_group, WIFI_CONNECTED_BIT);
+        wifi_status_set(WIFI_MANAGER_STATUS_CONNECTED);
         ESP_LOGI(TAG, "Wi-Fi connected, IP: " IPSTR, IP2STR(&event->ip_info.ip));
     }
 }
@@ -141,7 +155,7 @@ static esp_err_t wifi_manager_nvs_init(void)
     return ret;
 }
 
-esp_err_t wifi_manager_start(void)
+static esp_err_t wifi_manager_start_impl(void)
 {
     if (wifi_started)
     {
@@ -216,6 +230,21 @@ esp_err_t wifi_manager_start(void)
     return ESP_OK;
 }
 
+esp_err_t wifi_manager_start(void)
+{
+    if (!wifi_started)
+    {
+        wifi_status_set(WIFI_MANAGER_STATUS_CONNECTING);
+    }
+
+    esp_err_t ret = wifi_manager_start_impl();
+    if (ret != ESP_OK)
+    {
+        wifi_status_set(WIFI_MANAGER_STATUS_OFFLINE);
+    }
+    return ret;
+}
+
 bool wifi_manager_is_connected(void)
 {
     if (wifi_event_group == NULL)
@@ -225,6 +254,14 @@ bool wifi_manager_is_connected(void)
 
     EventBits_t bits = xEventGroupGetBits(wifi_event_group);
     return (bits & WIFI_CONNECTED_BIT) != 0;
+}
+
+wifi_manager_status_t wifi_manager_get_status(void)
+{
+    taskENTER_CRITICAL(&wifi_status_spinlock);
+    wifi_manager_status_t status = wifi_status;
+    taskEXIT_CRITICAL(&wifi_status_spinlock);
+    return status;
 }
 
 esp_err_t wifi_manager_wait_connected(TickType_t timeout_ticks)

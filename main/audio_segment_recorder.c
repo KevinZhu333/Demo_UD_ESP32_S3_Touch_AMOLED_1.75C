@@ -118,7 +118,7 @@ typedef struct {
     uint64_t total_attempt_us;
 } uploader_attempt_timing_t;
 
-/* When both are needed, take segment_mutex before storage_mutex. */
+/* When both are needed, take storage_mutex before segment_mutex. */
 static SemaphoreHandle_t segment_mutex;
 /* Protects namespace operations and path reservations, never network I/O. */
 static SemaphoreHandle_t storage_mutex;
@@ -144,6 +144,17 @@ static bool upload_task_started;
 static int64_t session_start_time_us = -1;
 static audio_segment_recorder_stats_t recorder_stats;
 static writer_segment_timing_t active_writer_timing;
+/* UI-facing lifecycle facts are cached under segment_mutex; UI never scans FATFS. */
+static bool ui_initialized;
+static bool ui_current_session_started;
+static bool ui_session_stopped;
+static bool ui_namespace_state_known;
+static bool ui_namespace_clear;
+static bool ui_upload_error;
+static uint32_t ui_upload_target_segment_index;
+static uint32_t ui_upload_error_segment_index;
+static char ui_upload_target_run_id[sizeof(recorder_stats.run_id)];
+static char ui_upload_error_run_id[sizeof(recorder_stats.run_id)];
 
 static void segment_writer_task(void *pvParameters);
 
@@ -231,6 +242,14 @@ static void storage_unlock(void)
     {
         xSemaphoreGive(storage_mutex);
     }
+}
+
+static bool runtime_objects_are_ready(void)
+{
+    taskENTER_CRITICAL(&runtime_init_spinlock);
+    bool ready = runtime_objects_ready;
+    taskEXIT_CRITICAL(&runtime_init_spinlock);
+    return ready;
 }
 
 static esp_err_t ensure_runtime_objects(void)
@@ -409,6 +428,71 @@ static uint32_t pending_segment_count_locked(void)
     return recorder_stats.segments_finalized > recorder_stats.segments_uploaded
                ? recorder_stats.segments_finalized - recorder_stats.segments_uploaded
                : 0;
+}
+
+static void latch_upload_error(const upload_segment_t *segment)
+{
+    if (segment == NULL || segment->run_id[0] == '\0' || segment->segment_index == 0)
+    {
+        return;
+    }
+
+    segment_lock();
+    if (!ui_upload_error ||
+        (ui_upload_error_segment_index == segment->segment_index &&
+         strcmp(ui_upload_error_run_id, segment->run_id) == 0))
+    {
+        ui_upload_error = true;
+        ui_upload_error_segment_index = segment->segment_index;
+        snprintf(ui_upload_error_run_id,
+                 sizeof(ui_upload_error_run_id),
+                 "%s",
+                 segment->run_id);
+    }
+    segment_unlock();
+}
+
+static void clear_matching_upload_error_locked(const upload_segment_t *segment)
+{
+    if (segment != NULL &&
+        ui_upload_error &&
+        ui_upload_error_segment_index == segment->segment_index &&
+        strcmp(ui_upload_error_run_id, segment->run_id) == 0)
+    {
+        ui_upload_error = false;
+        ui_upload_error_segment_index = 0;
+        ui_upload_error_run_id[0] = '\0';
+    }
+}
+
+static void publish_upload_target(const upload_segment_t *segment)
+{
+    if (segment == NULL || segment->run_id[0] == '\0' || segment->segment_index == 0)
+    {
+        return;
+    }
+
+    segment_lock();
+    if (strcmp(recorder_stats.run_id, segment->run_id) == 0)
+    {
+        ui_upload_target_segment_index = segment->segment_index;
+        snprintf(ui_upload_target_run_id,
+                 sizeof(ui_upload_target_run_id),
+                 "%s",
+                 segment->run_id);
+    }
+    segment_unlock();
+}
+
+static void clear_matching_upload_target_locked(const upload_segment_t *segment)
+{
+    if (segment != NULL &&
+        ui_upload_target_segment_index == segment->segment_index &&
+        strcmp(ui_upload_target_run_id, segment->run_id) == 0)
+    {
+        ui_upload_target_segment_index = 0;
+        ui_upload_target_run_id[0] = '\0';
+    }
 }
 
 static uint64_t recorder_monotonic_ms(void)
@@ -988,12 +1072,21 @@ static esp_err_t load_pending_segment(uint32_t segment_index, upload_segment_t *
     return ESP_FAIL;
 }
 
-static esp_err_t ensure_no_segment_artifacts_locked(void)
+static esp_err_t inspect_segment_namespace_locked(bool log_blocker, bool *clear)
 {
+    if (clear == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *clear = false;
+
     if (active_storage_path[0] != '\0' || upload_storage_path[0] != '\0')
     {
-        ESP_LOGW(TAG, "Recording start blocked by active storage reservation");
-        return ESP_ERR_INVALID_STATE;
+        if (log_blocker)
+        {
+            ESP_LOGW(TAG, "Recording start blocked by active storage reservation");
+        }
+        return ESP_OK;
     }
 
     DIR *dir = opendir(SEGMENT_STORAGE_ROOT);
@@ -1002,24 +1095,64 @@ static esp_err_t ensure_no_segment_artifacts_locked(void)
         return ESP_FAIL;
     }
 
-    esp_err_t ret = ESP_OK;
     struct dirent *entry = NULL;
-    while ((entry = readdir(dir)) != NULL)
+    int scan_errno = 0;
+    while (1)
     {
+        errno = 0;
+        entry = readdir(dir);
+        if (entry == NULL)
+        {
+            scan_errno = errno;
+            break;
+        }
+
         uint32_t segment_index = 0;
         if (parse_segment_wav_name(entry->d_name, &segment_index) ||
             parse_segment_meta_name(entry->d_name, &segment_index) ||
             parse_segment_tmp_meta_name(entry->d_name, &segment_index))
         {
-            ESP_LOGW(TAG,
-                     "Recording start blocked by pending segment artifact name=%s segment_index=%" PRIu32,
-                     entry->d_name,
-                     segment_index);
-            ret = ESP_ERR_INVALID_STATE;
+            if (log_blocker)
+            {
+                ESP_LOGW(TAG,
+                         "Recording start blocked by pending segment artifact name=%s segment_index=%" PRIu32,
+                         entry->d_name,
+                         segment_index);
+            }
             break;
         }
     }
+    bool found_artifact = entry != NULL;
     closedir(dir);
+    if (!found_artifact && scan_errno != 0)
+    {
+        return ESP_FAIL;
+    }
+    *clear = !found_artifact;
+    return ESP_OK;
+}
+
+static esp_err_t ensure_no_segment_artifacts_locked(void)
+{
+    bool clear = false;
+    esp_err_t ret = inspect_segment_namespace_locked(true, &clear);
+    if (ret != ESP_OK)
+    {
+        return ret;
+    }
+    return clear ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
+static esp_err_t refresh_namespace_cache(void)
+{
+    bool clear = false;
+    storage_lock();
+    esp_err_t ret = inspect_segment_namespace_locked(false, &clear);
+    segment_lock();
+    ui_namespace_state_known = ret == ESP_OK;
+    ui_namespace_clear = ret == ESP_OK && clear && !recorder_active && !accepting;
+    segment_unlock();
+    storage_unlock();
     return ret;
 }
 
@@ -1067,6 +1200,10 @@ static esp_err_t open_active_segment(uint32_t segment_index)
     }
     snprintf(active_storage_path, sizeof(active_storage_path), "%s", active_segment.path);
     storage_unlock();
+    segment_lock();
+    ui_namespace_state_known = true;
+    ui_namespace_clear = false;
+    segment_unlock();
 
     active_segment.fp = fopen(active_segment.path, "wb");
     if (active_segment.fp == NULL)
@@ -1212,6 +1349,10 @@ static esp_err_t finalize_active_segment(bool enqueue)
             active_storage_path[0] = '\0';
         }
         storage_unlock();
+        if (ret == ESP_OK)
+        {
+            ret = refresh_namespace_cache();
+        }
         return ret;
     }
 
@@ -1683,13 +1824,15 @@ static bool ack_matches_upload(const char *body, const upload_segment_t *segment
 static esp_err_t upload_segment_file(upload_segment_t *segment,
                                      uploader_attempt_timing_t *timing,
                                      uint8_t *scratch,
-                                     size_t scratch_len)
+                                     size_t scratch_len,
+                                     bool *upload_attempt_started)
 {
     if (segment == NULL || timing == NULL || scratch == NULL ||
-        scratch_len < SEGMENT_ACK_MAX_BYTES)
+        scratch_len < SEGMENT_ACK_MAX_BYTES || upload_attempt_started == NULL)
     {
         return ESP_ERR_INVALID_ARG;
     }
+    *upload_attempt_started = false;
     if (!audio_segment_recorder_upload_enabled())
     {
         return ESP_ERR_INVALID_STATE;
@@ -1701,6 +1844,7 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
     {
         return ret;
     }
+    *upload_attempt_started = true;
 
     char sha256_hex[65] = {0};
     size_t file_size = 0;
@@ -1946,8 +2090,24 @@ static esp_err_t cleanup_acked_segment(const upload_segment_t *segment)
     }
 
     upload_storage_path[0] = '\0';
-    uint64_t cleanup_event_monotonic_ms = recorder_monotonic_ms();
+    bool namespace_clear = false;
+    esp_err_t namespace_ret = inspect_segment_namespace_locked(false, &namespace_clear);
+    if (namespace_ret != ESP_OK)
+    {
+        snprintf(upload_storage_path, sizeof(upload_storage_path), "%s", segment->path);
+    }
+    segment_lock();
+    ui_namespace_state_known = namespace_ret == ESP_OK;
+    ui_namespace_clear = namespace_ret == ESP_OK && namespace_clear &&
+                         !recorder_active && !accepting;
+    segment_unlock();
     storage_unlock();
+    if (namespace_ret != ESP_OK)
+    {
+        return namespace_ret;
+    }
+
+    uint64_t cleanup_event_monotonic_ms = recorder_monotonic_ms();
     ESP_LOGI(TAG,
              "segment_event=segment_cleanup_complete event_monotonic_ms=%" PRIu64 " run_id=%s segment_index=%" PRIu32,
              cleanup_event_monotonic_ms,
@@ -2042,6 +2202,9 @@ static void upload_segment_until_acked(upload_segment_t *segment,
         sample_uploader_stack_min(&timing);
         if (reserve_ret != ESP_OK)
         {
+            segment_lock();
+            clear_matching_upload_target_locked(segment);
+            segment_unlock();
             timing.total_attempt_us =
                 timing.filesystem_scan_us + recorder_elapsed_us(attempt_start_us);
             emit_uploader_timing(segment, &timing, retry_number, reserve_ret);
@@ -2052,8 +2215,14 @@ static void upload_segment_until_acked(upload_segment_t *segment,
                      esp_err_to_name(reserve_ret));
             break;
         }
+        publish_upload_target(segment);
 
-        esp_err_t ret = upload_segment_file(segment, &timing, scratch, scratch_len);
+        bool upload_attempt_started = false;
+        esp_err_t ret = upload_segment_file(segment,
+                                            &timing,
+                                            scratch,
+                                            scratch_len,
+                                            &upload_attempt_started);
         if (ret == ESP_OK)
         {
             bool same_run = false;
@@ -2062,6 +2231,8 @@ static void upload_segment_until_acked(upload_segment_t *segment,
             uint32_t pending_count = 0;
             uint64_t ack_event_monotonic_ms = 0;
             segment_lock();
+            clear_matching_upload_error_locked(segment);
+            clear_matching_upload_target_locked(segment);
             if (strcmp(recorder_stats.run_id, segment->run_id) == 0)
             {
                 recorder_stats.segments_uploaded++;
@@ -2113,6 +2284,10 @@ static void upload_segment_until_acked(upload_segment_t *segment,
             break;
         }
 
+        if (upload_attempt_started)
+        {
+            latch_upload_error(segment);
+        }
         release_upload_reservation(segment);
         sample_uploader_stack_min(&timing);
         timing.total_attempt_us =
@@ -2254,7 +2429,27 @@ esp_err_t audio_segment_recorder_start_pending_uploads(void)
 
 esp_err_t audio_segment_recorder_init(void)
 {
-    return ensure_runtime_objects();
+    esp_err_t ret = ensure_runtime_objects();
+    if (ret != ESP_OK)
+    {
+        return ret;
+    }
+
+    ret = ensure_segment_storage();
+    if (ret != ESP_OK)
+    {
+        return ret;
+    }
+    ret = refresh_namespace_cache();
+    if (ret != ESP_OK)
+    {
+        return ret;
+    }
+
+    segment_lock();
+    ui_initialized = true;
+    segment_unlock();
+    return ESP_OK;
 }
 
 esp_err_t audio_segment_recorder_start(void)
@@ -2326,6 +2521,10 @@ esp_err_t audio_segment_recorder_start(void)
         writer_result = ESP_OK;
         accepting = false;
         recorder_active = true;
+        ui_current_session_started = true;
+        ui_session_stopped = false;
+        ui_namespace_state_known = true;
+        ui_namespace_clear = false;
     }
     segment_unlock();
 
@@ -2464,8 +2663,15 @@ esp_err_t audio_segment_recorder_stop(void)
         latch_writer_result(ESP_FAIL);
     }
 
+    esp_err_t namespace_ret = refresh_namespace_cache();
+
     segment_lock();
     esp_err_t ret = writer_result;
+    if (ret == ESP_OK && namespace_ret != ESP_OK)
+    {
+        ret = namespace_ret;
+    }
+    ui_session_stopped = true;
     session_start_time_us = -1;
     audio_segment_recorder_stats_t stats = recorder_stats;
     segment_unlock();
@@ -2512,5 +2718,49 @@ void audio_segment_recorder_get_stats(audio_segment_recorder_stats_t *stats)
 
     segment_lock();
     *stats = recorder_stats;
+    segment_unlock();
+}
+
+void audio_segment_recorder_get_ui_snapshot(audio_segment_recorder_ui_snapshot_t *snapshot)
+{
+    if (snapshot == NULL)
+    {
+        return;
+    }
+
+    memset(snapshot, 0, sizeof(*snapshot));
+    if (!runtime_objects_are_ready())
+    {
+        return;
+    }
+
+    segment_lock();
+    snapshot->initialized = ui_initialized;
+    snapshot->active = recorder_active && accepting && writer_result == ESP_OK;
+    snapshot->current_session_started = ui_current_session_started;
+    snapshot->session_stopped = ui_session_stopped;
+    snapshot->namespace_state_known = ui_namespace_state_known;
+    snapshot->namespace_clear = ui_namespace_clear;
+    snapshot->upload_error = ui_upload_error;
+    if (ui_upload_target_segment_index > 0 &&
+        strcmp(ui_upload_target_run_id, recorder_stats.run_id) == 0)
+    {
+        snapshot->upload_target_segment_index = ui_upload_target_segment_index;
+    }
+    snapshot->segments_finalized = recorder_stats.segments_finalized;
+    snapshot->segments_uploaded = recorder_stats.segments_uploaded;
+    snapshot->pending_segments = pending_segment_count_locked();
+    snapshot->upload_error_segment_index = ui_upload_error_segment_index;
+    snprintf(snapshot->run_id, sizeof(snapshot->run_id), "%s", recorder_stats.run_id);
+    snprintf(snapshot->upload_error_run_id,
+             sizeof(snapshot->upload_error_run_id),
+             "%s",
+             ui_upload_error_run_id);
+    snapshot->session_complete = snapshot->current_session_started &&
+                                 snapshot->session_stopped &&
+                                 snapshot->pending_segments == 0 &&
+                                 snapshot->namespace_state_known &&
+                                 snapshot->namespace_clear &&
+                                 !snapshot->active;
     segment_unlock();
 }

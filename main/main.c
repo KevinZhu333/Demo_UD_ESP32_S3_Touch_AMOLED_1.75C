@@ -26,7 +26,7 @@
 #define CHANNELS 2
 #define UI_STATUS_REFRESH_MS 200
 #define UI_WIDTH 300
-#define STATUS_MESSAGE_LEN 32
+#define STATUS_MESSAGE_LEN 96
 #define STARTUP_ERROR_MESSAGE_LEN 64
 #define DISPLAY_AUTO_OFF_DELAY_MS 10000
 #define RECORDING_WAKE_DOUBLE_TAP_WINDOW_MS 700
@@ -44,11 +44,14 @@ typedef enum {
     APP_UI_STATE_READY,
     APP_UI_STATE_RECORD_STARTING,
     APP_UI_STATE_RECORDING,
+    APP_UI_STATE_RECORD_STOPPING,
+    APP_UI_STATE_STOPPED,
     APP_UI_STATE_ERROR,
 } app_ui_state_t;
 
 typedef enum {
     APP_CMD_START_RECORDING,
+    APP_CMD_STOP_RECORDING,
 } app_command_type_t;
 
 typedef struct {
@@ -60,6 +63,9 @@ __attribute__((aligned(16))) int16_t raw_data[N_SAMPLES * CHANNELS];
 static lv_obj_t *record_btn;
 static lv_obj_t *stop_btn;
 static lv_obj_t *status_label;
+static lv_obj_t *wifi_label;
+static lv_obj_t *segment_count_label;
+static lv_obj_t *upload_error_label;
 static lv_obj_t *wake_layer;
 static lv_obj_t *startup_error_label;
 static lv_timer_t *startup_error_timer;
@@ -68,11 +74,8 @@ static QueueHandle_t app_command_queue;
 static TaskHandle_t deferred_network_start_task_handle;
 static app_ui_state_t app_ui_state = APP_UI_STATE_STARTING;
 static TickType_t recording_started_tick;
-static bool recording_cloud_active = false;
-static bool recording_local_only = false;
 static bool recorder_storage_error = false;
-static bool pending_status_available = false;
-static char pending_status_message[STATUS_MESSAGE_LEN];
+static bool force_display_on_pending;
 static char startup_error_message[STARTUP_ERROR_MESSAGE_LEN] = "Storage/audio startup failed";
 static bool startup_error_screen_event_registered = false;
 static wl_handle_t storage_wl_handle = WL_INVALID_HANDLE;
@@ -86,6 +89,7 @@ static TickType_t recording_wake_first_tap_tick;
 static TickType_t recording_wake_press_start_tick;
 
 static void refresh_recording_controls(void);
+static void set_button_enabled(lv_obj_t *button, bool enabled);
 static void set_status_text(const char *text);
 
 static void app_heap_diag_log(const char *milestone)
@@ -133,56 +137,11 @@ static void app_state_unlock(void)
     }
 }
 
-static void app_status_post_locked(const char *status)
-{
-    if (status == NULL)
-    {
-        return;
-    }
-
-    snprintf(pending_status_message, sizeof(pending_status_message), "%s", status);
-    pending_status_available = true;
-}
-
 static void set_startup_error_message(const char *step, esp_err_t ret)
 {
     ESP_LOGE(TAG, "%s failed: %s", step, esp_err_to_name(ret));
     snprintf(startup_error_message, sizeof(startup_error_message),
              "%s failed\n%s", step, esp_err_to_name(ret));
-}
-
-static bool app_status_take(char *status, size_t status_len)
-{
-    bool has_status = false;
-
-    app_state_lock();
-    if (pending_status_available && status && status_len > 0)
-    {
-        snprintf(status, status_len, "%s", pending_status_message);
-        pending_status_available = false;
-        has_status = true;
-    }
-    app_state_unlock();
-
-    return has_status;
-}
-
-static bool app_recording_cloud_active(void)
-{
-    app_state_lock();
-    bool active = recording_cloud_active;
-    app_state_unlock();
-
-    return active;
-}
-
-static bool app_recording_local_only(void)
-{
-    app_state_lock();
-    bool local_only = recording_local_only;
-    app_state_unlock();
-
-    return local_only;
 }
 
 static app_ui_state_t app_state_get(void)
@@ -191,6 +150,15 @@ static app_ui_state_t app_state_get(void)
     app_ui_state_t state = app_ui_state;
     app_state_unlock();
     return state;
+}
+
+static bool app_display_force_on_take(void)
+{
+    app_state_lock();
+    bool force_on = force_display_on_pending;
+    force_display_on_pending = false;
+    app_state_unlock();
+    return force_on;
 }
 
 static void app_state_snapshot(app_ui_state_t *state, TickType_t *started_tick, bool *storage_error)
@@ -211,36 +179,12 @@ static void app_state_snapshot(app_ui_state_t *state, TickType_t *started_tick, 
     app_state_unlock();
 }
 
-static void app_state_set_record_starting(void)
-{
-    app_state_lock();
-    app_ui_state = APP_UI_STATE_RECORD_STARTING;
-    recording_cloud_active = false;
-    recording_local_only = false;
-    recorder_storage_error = false;
-    pending_status_available = false;
-    app_state_unlock();
-}
-
-static void app_state_set_error(void)
-{
-    app_state_lock();
-    app_ui_state = APP_UI_STATE_ERROR;
-    recording_cloud_active = false;
-    recording_local_only = false;
-    recorder_storage_error = false;
-    pending_status_available = false;
-    app_state_unlock();
-}
-
 static void app_state_set_ready(void)
 {
     app_state_lock();
     app_ui_state = APP_UI_STATE_READY;
-    recording_cloud_active = false;
-    recording_local_only = false;
     recorder_storage_error = false;
-    pending_status_available = false;
+    force_display_on_pending = false;
     app_state_unlock();
 }
 
@@ -248,10 +192,7 @@ static void app_state_set_startup_error(void)
 {
     app_state_lock();
     app_ui_state = APP_UI_STATE_STARTUP_ERROR;
-    recording_cloud_active = false;
-    recording_local_only = false;
     recorder_storage_error = false;
-    pending_status_available = false;
     app_state_unlock();
 }
 
@@ -280,36 +221,64 @@ static uint32_t ticks_to_seconds(TickType_t ticks)
     return (uint32_t)(pdTICKS_TO_MS(ticks) / 1000);
 }
 
-static esp_err_t finalize_recording_locked(uint32_t *saved_seconds)
+static bool recorder_start_facts_eligible(
+    const audio_segment_recorder_ui_snapshot_t *recorder,
+    wifi_manager_status_t wifi_status)
 {
-    uint32_t elapsed_seconds = ticks_to_seconds(xTaskGetTickCount() - recording_started_tick);
-    esp_err_t ret = audio_segment_recorder_stop();
-
-    app_ui_state = ret == ESP_OK ? APP_UI_STATE_READY : APP_UI_STATE_ERROR;
-    recording_cloud_active = false;
-    recording_local_only = false;
-    recorder_storage_error = ret != ESP_OK;
-    pending_status_available = false;
-
-    if (ret == ESP_OK && saved_seconds)
+    if (recorder == NULL)
     {
-        *saved_seconds = elapsed_seconds;
+        return false;
     }
-    return ret;
+
+    bool lifecycle_ready = !recorder->current_session_started ||
+                           recorder->session_complete;
+    return wifi_status == WIFI_MANAGER_STATUS_CONNECTED &&
+           recorder->initialized &&
+           !recorder->active &&
+           recorder->namespace_state_known &&
+           recorder->namespace_clear &&
+           lifecycle_ready;
 }
 
-static void stop_failed_recording_locked(const char *status)
+static bool app_start_eligible(
+    app_ui_state_t state,
+    const audio_segment_recorder_ui_snapshot_t *recorder,
+    wifi_manager_status_t wifi_status)
 {
-    (void)audio_segment_recorder_stop();
-    app_ui_state = APP_UI_STATE_ERROR;
-    recording_cloud_active = false;
-    recording_local_only = false;
-    recorder_storage_error = true;
-    app_status_post_locked(status);
+    if (recorder == NULL)
+    {
+        return false;
+    }
+
+    bool lifecycle_ready =
+        (state == APP_UI_STATE_READY && !recorder->current_session_started) ||
+        (state == APP_UI_STATE_STOPPED && recorder->session_complete);
+    return lifecycle_ready && recorder_start_facts_eligible(recorder, wifi_status);
 }
 
 static void app_command_start_recording(void)
 {
+    audio_segment_recorder_ui_snapshot_t recorder;
+    audio_segment_recorder_get_ui_snapshot(&recorder);
+    wifi_manager_status_t wifi_status = wifi_manager_get_status();
+
+    app_state_lock();
+    bool command_expected = app_ui_state == APP_UI_STATE_RECORD_STARTING;
+    app_state_unlock();
+    if (!command_expected || !recorder_start_facts_eligible(&recorder, wifi_status))
+    {
+        ESP_LOGW(TAG, "Recording start rejected after lifecycle/connectivity re-check");
+        app_state_lock();
+        if (app_ui_state == APP_UI_STATE_RECORD_STARTING)
+        {
+            app_ui_state = recorder.current_session_started
+                               ? APP_UI_STATE_STOPPED
+                               : APP_UI_STATE_READY;
+        }
+        app_state_unlock();
+        return;
+    }
+
     esp_err_t ret = audio_segment_recorder_start();
     if (ret != ESP_OK)
     {
@@ -317,12 +286,9 @@ static void app_command_start_recording(void)
         app_state_lock();
         if (app_ui_state == APP_UI_STATE_RECORD_STARTING)
         {
-            app_ui_state = APP_UI_STATE_READY;
-            recording_cloud_active = false;
-            recording_local_only = false;
-            recorder_storage_error = false;
-            pending_status_available = false;
-            app_status_post_locked("Storage error");
+            app_ui_state = APP_UI_STATE_ERROR;
+            recorder_storage_error = true;
+            force_display_on_pending = true;
         }
         app_state_unlock();
         return;
@@ -338,11 +304,7 @@ static void app_command_start_recording(void)
     {
         app_ui_state = APP_UI_STATE_RECORDING;
         recording_started_tick = xTaskGetTickCount();
-        recording_cloud_active = cloud_active;
-        recording_local_only = !cloud_active;
         recorder_storage_error = false;
-        pending_status_available = false;
-        app_status_post_locked(cloud_active ? "Recording" : "Local only");
     }
     else
     {
@@ -357,6 +319,40 @@ static void app_command_start_recording(void)
     else
     {
         app_heap_diag_log("after recording starts");
+    }
+}
+
+static void app_command_stop_recording(void)
+{
+    app_state_lock();
+    bool command_expected = app_ui_state == APP_UI_STATE_RECORD_STOPPING;
+    TickType_t started_tick = recording_started_tick;
+    app_state_unlock();
+    if (!command_expected)
+    {
+        ESP_LOGW(TAG, "Ignoring stale Stop command");
+        return;
+    }
+
+    esp_err_t ret = audio_segment_recorder_stop();
+    uint32_t saved_seconds = ticks_to_seconds(xTaskGetTickCount() - started_tick);
+
+    app_state_lock();
+    if (app_ui_state == APP_UI_STATE_RECORD_STOPPING)
+    {
+        app_ui_state = ret == ESP_OK ? APP_UI_STATE_STOPPED : APP_UI_STATE_ERROR;
+        recorder_storage_error = ret != ESP_OK;
+        force_display_on_pending = ret != ESP_OK;
+    }
+    app_state_unlock();
+
+    if (ret == ESP_OK)
+    {
+        ESP_LOGI(TAG, "Recording stopped after %" PRIu32 " seconds", saved_seconds);
+    }
+    else
+    {
+        ESP_LOGE(TAG, "Recording finalize failed: %s", esp_err_to_name(ret));
     }
 }
 
@@ -377,16 +373,14 @@ static void app_command_task(void *pvParameters)
         case APP_CMD_START_RECORDING:
             app_command_start_recording();
             break;
+        case APP_CMD_STOP_RECORDING:
+            app_command_stop_recording();
+            break;
         default:
             ESP_LOGW(TAG, "Unknown app command: %d", command.type);
             break;
         }
     }
-}
-
-static void format_status_duration(char *buffer, size_t buffer_len, const char *prefix, uint32_t seconds)
-{
-    snprintf(buffer, buffer_len, "%s %02" PRIu32 ":%02" PRIu32, prefix, seconds / 60, seconds % 60);
 }
 
 static void display_auto_off_activity_mark(void)
@@ -549,7 +543,8 @@ static void audio_capture_task(void *pvParameters)
         }
 
         app_ui_state_t state = app_state_get();
-        if (state != APP_UI_STATE_RECORDING)
+        if (state != APP_UI_STATE_RECORDING &&
+            state != APP_UI_STATE_RECORD_STOPPING)
         {
             continue;
         }
@@ -557,8 +552,18 @@ static void audio_capture_task(void *pvParameters)
         esp_err_t segment_ret = audio_segment_recorder_write_pcm(raw_data, bytes_read);
         if (segment_ret != ESP_OK)
         {
+            bool stop_failed_session = false;
             app_state_lock();
             if (app_ui_state == APP_UI_STATE_RECORDING)
+            {
+                app_ui_state = APP_UI_STATE_ERROR;
+                recorder_storage_error = true;
+                force_display_on_pending = true;
+                stop_failed_session = true;
+            }
+            app_state_unlock();
+
+            if (stop_failed_session)
             {
                 audio_segment_recorder_stats_t stats;
                 audio_segment_recorder_get_stats(&stats);
@@ -568,9 +573,8 @@ static void audio_capture_task(void *pvParameters)
                          stats.local_gap_count,
                          stats.storage_overflow_count,
                          stats.queue_overflow_count);
-                stop_failed_recording_locked("Storage error");
+                (void)audio_segment_recorder_stop();
             }
-            app_state_unlock();
             continue;
         }
     }
@@ -580,50 +584,130 @@ static void status_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
 
-    app_ui_state_t state = APP_UI_STATE_READY;
-    TickType_t started_tick = 0;
-    bool storage_error = false;
-    app_state_snapshot(&state, &started_tick, &storage_error);
-
-    char pending_status[STATUS_MESSAGE_LEN];
-    if (app_status_take(pending_status, sizeof(pending_status)))
+    if (app_display_force_on_take())
     {
         display_auto_off_force_on();
-        set_status_text(pending_status);
     }
-    else if (state == APP_UI_STATE_STARTING)
+
+    app_ui_state_t state = APP_UI_STATE_READY;
+    bool storage_error = false;
+    app_state_snapshot(&state, NULL, &storage_error);
+
+    audio_segment_recorder_ui_snapshot_t recorder;
+    audio_segment_recorder_get_ui_snapshot(&recorder);
+    wifi_manager_status_t wifi_status = wifi_manager_get_status();
+
+    const char *wifi_text = "Wi-Fi: Connecting";
+    if (wifi_status == WIFI_MANAGER_STATUS_CONNECTED)
     {
-        set_status_text("Starting...");
+        wifi_text = "Wi-Fi: Connected";
+    }
+    else if (wifi_status == WIFI_MANAGER_STATUS_OFFLINE)
+    {
+        wifi_text = "Wi-Fi: Offline";
+    }
+    if (wifi_label != NULL)
+    {
+        lv_label_set_text(wifi_label, wifi_text);
+    }
+
+    char counts[48];
+    snprintf(counts,
+             sizeof(counts),
+             "Uploaded %" PRIu32 " · Pending %" PRIu32,
+             recorder.segments_uploaded,
+             recorder.pending_segments);
+    if (segment_count_label != NULL)
+    {
+        lv_label_set_text(segment_count_label, counts);
+    }
+    if (upload_error_label != NULL)
+    {
+        lv_label_set_text(upload_error_label,
+                          recorder.upload_error ? "Upload error" : "");
+    }
+
+    char status[STATUS_MESSAGE_LEN];
+    if (state == APP_UI_STATE_STARTING || state == APP_UI_STATE_RECORD_STARTING)
+    {
+        snprintf(status, sizeof(status), "Starting...");
     }
     else if (state == APP_UI_STATE_STARTUP_ERROR)
     {
-        set_status_text("Error");
+        snprintf(status, sizeof(status), "Error");
+    }
+    else if (state == APP_UI_STATE_READY)
+    {
+        if (!recorder.namespace_state_known || !recorder.namespace_clear)
+        {
+            snprintf(status, sizeof(status), "Stopped · finalizing");
+        }
+        else if (wifi_status == WIFI_MANAGER_STATUS_CONNECTING)
+        {
+            snprintf(status, sizeof(status), "Connecting to Wi-Fi");
+        }
+        else if (wifi_status == WIFI_MANAGER_STATUS_OFFLINE)
+        {
+            snprintf(status, sizeof(status), "Offline");
+        }
+        else
+        {
+            snprintf(status, sizeof(status), "Ready");
+        }
     }
     else if (state == APP_UI_STATE_RECORDING)
     {
-        char status[24];
-        const char *prefix = "Recording";
-        if (app_recording_cloud_active())
+        if (wifi_status != WIFI_MANAGER_STATUS_CONNECTED)
         {
-            prefix = "Recording";
+            snprintf(status, sizeof(status), "Wi-Fi lost · recording locally");
         }
-        else if (app_recording_local_only())
+        else if (recorder.pending_segments > 0 && recorder.upload_target_segment_index > 0)
         {
-            prefix = "Local only";
+            snprintf(status,
+                     sizeof(status),
+                     "Recording · uploading segment %" PRIu32,
+                     recorder.upload_target_segment_index);
         }
-        format_status_duration(status, sizeof(status), prefix, ticks_to_seconds(xTaskGetTickCount() - started_tick));
-        set_status_text(status);
+        else
+        {
+            snprintf(status, sizeof(status), "Recording");
+        }
     }
-    else if (state == APP_UI_STATE_RECORD_STARTING)
+    else if (state == APP_UI_STATE_RECORD_STOPPING)
     {
-        set_status_text("Starting...");
+        snprintf(status, sizeof(status), "Stopping...");
     }
-    else if (state == APP_UI_STATE_ERROR)
+    else if (state == APP_UI_STATE_STOPPED)
     {
-        set_status_text(storage_error ? "Storage error" : "Error");
+        if (recorder.pending_segments > 0)
+        {
+            snprintf(status,
+                     sizeof(status),
+                     "Stopped · uploading %" PRIu32,
+                     recorder.pending_segments);
+        }
+        else if (recorder.session_complete)
+        {
+            snprintf(status,
+                     sizeof(status),
+                     "Complete · %" PRIu32 " segments uploaded",
+                     recorder.segments_uploaded);
+        }
+        else
+        {
+            snprintf(status, sizeof(status), "Stopped · finalizing");
+        }
     }
+    else
+    {
+        snprintf(status, sizeof(status), storage_error ? "Storage error" : "Error");
+    }
+    set_status_text(status);
 
-    refresh_recording_controls();
+    bool record_enabled = app_start_eligible(state, &recorder, wifi_status);
+    bool stop_enabled = state == APP_UI_STATE_RECORDING && recorder.active;
+    set_button_enabled(record_btn, record_enabled);
+    set_button_enabled(stop_btn, stop_enabled);
     display_auto_off_maybe_sleep();
 }
 
@@ -649,9 +733,12 @@ static void refresh_recording_controls(void)
     app_ui_state_t state = APP_UI_STATE_READY;
     app_state_snapshot(&state, NULL, NULL);
 
-    bool record_enabled = (state == APP_UI_STATE_READY) ||
-                          (state == APP_UI_STATE_ERROR);
-    bool stop_enabled = state == APP_UI_STATE_RECORDING;
+    audio_segment_recorder_ui_snapshot_t recorder;
+    audio_segment_recorder_get_ui_snapshot(&recorder);
+    wifi_manager_status_t wifi_status = wifi_manager_get_status();
+
+    bool record_enabled = app_start_eligible(state, &recorder, wifi_status);
+    bool stop_enabled = state == APP_UI_STATE_RECORDING && recorder.active;
 
     set_button_enabled(record_btn, record_enabled);
     set_button_enabled(stop_btn, stop_enabled);
@@ -674,16 +761,43 @@ static void record_button_event_cb(lv_event_t *event)
 
     display_auto_off_wake();
 
-    app_state_set_record_starting();
+    app_ui_state_t previous_state = APP_UI_STATE_READY;
+    app_state_snapshot(&previous_state, NULL, NULL);
+    audio_segment_recorder_ui_snapshot_t recorder;
+    audio_segment_recorder_get_ui_snapshot(&recorder);
+    if (!app_start_eligible(previous_state, &recorder, wifi_manager_get_status()))
+    {
+        refresh_recording_controls();
+        return;
+    }
+
+    bool accepted = false;
+    app_state_lock();
+    if (app_ui_state == previous_state)
+    {
+        app_ui_state = APP_UI_STATE_RECORD_STARTING;
+        recorder_storage_error = false;
+        accepted = true;
+    }
+    app_state_unlock();
+    if (!accepted)
+    {
+        refresh_recording_controls();
+        return;
+    }
+
     display_auto_off_activity_mark();
     set_status_text("Starting...");
     refresh_recording_controls();
 
     if (!app_command_send(APP_CMD_START_RECORDING))
     {
-        app_state_set_error();
-        display_auto_off_force_on();
-        set_status_text("Error");
+        app_state_lock();
+        if (app_ui_state == APP_UI_STATE_RECORD_STARTING)
+        {
+            app_ui_state = previous_state;
+        }
+        app_state_unlock();
         refresh_recording_controls();
     }
 }
@@ -697,7 +811,6 @@ static void stop_button_event_cb(lv_event_t *event)
 
     display_auto_off_wake();
 
-    uint32_t saved_seconds = 0;
     app_state_lock();
     if (app_ui_state != APP_UI_STATE_RECORDING)
     {
@@ -705,25 +818,23 @@ static void stop_button_event_cb(lv_event_t *event)
         refresh_recording_controls();
         return;
     }
-
-    esp_err_t ret = finalize_recording_locked(&saved_seconds);
+    app_ui_state = APP_UI_STATE_RECORD_STOPPING;
     app_state_unlock();
 
-    if (ret != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Recording finalize failed: %s", esp_err_to_name(ret));
-        display_auto_off_force_on();
-        set_status_text("Storage error");
-        refresh_recording_controls();
-        return;
-    }
-
-    char status[STATUS_MESSAGE_LEN];
-    format_status_duration(status, sizeof(status), "Stopped", saved_seconds);
-    ESP_LOGI(TAG, "Recording stopped after %" PRIu32 " seconds", saved_seconds);
-    display_auto_off_force_on();
-    set_status_text(status);
+    display_auto_off_activity_mark();
+    set_status_text("Stopping...");
     refresh_recording_controls();
+
+    if (!app_command_send(APP_CMD_STOP_RECORDING))
+    {
+        app_state_lock();
+        if (app_ui_state == APP_UI_STATE_RECORD_STOPPING)
+        {
+            app_ui_state = APP_UI_STATE_RECORDING;
+        }
+        app_state_unlock();
+        refresh_recording_controls();
+    }
 }
 
 static void wake_layer_event_cb(lv_event_t *event)
@@ -875,7 +986,7 @@ void create_app_ui(void)
 
     lv_obj_t *controls = lv_obj_create(lv_screen_active());
     lv_obj_set_size(controls, UI_WIDTH, 44);
-    lv_obj_align(controls, LV_ALIGN_CENTER, 0, -12);
+    lv_obj_align(controls, LV_ALIGN_CENTER, 0, -25);
     lv_obj_set_flex_flow(controls, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(controls, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_all(controls, 0, 0);
@@ -886,9 +997,29 @@ void create_app_ui(void)
     record_btn = create_control_button(controls, "Start", record_button_event_cb);
     stop_btn = create_control_button(controls, "Stop", stop_button_event_cb);
 
+    wifi_label = lv_label_create(lv_screen_active());
+    lv_label_set_text(wifi_label, "Wi-Fi: Connecting");
+    lv_obj_set_width(wifi_label, 420);
+    lv_obj_set_style_text_align(wifi_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(wifi_label, LV_ALIGN_CENTER, 0, -90);
+
     status_label = lv_label_create(lv_screen_active());
     lv_label_set_text(status_label, "Starting...");
-    lv_obj_align(status_label, LV_ALIGN_CENTER, 0, 42);
+    lv_obj_set_width(status_label, 440);
+    lv_obj_set_style_text_align(status_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(status_label, LV_ALIGN_CENTER, 0, 40);
+
+    segment_count_label = lv_label_create(lv_screen_active());
+    lv_label_set_text(segment_count_label, "Uploaded 0 · Pending 0");
+    lv_obj_set_width(segment_count_label, 420);
+    lv_obj_set_style_text_align(segment_count_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(segment_count_label, LV_ALIGN_CENTER, 0, 75);
+
+    upload_error_label = lv_label_create(lv_screen_active());
+    lv_label_set_text(upload_error_label, "");
+    lv_obj_set_width(upload_error_label, 420);
+    lv_obj_set_style_text_align(upload_error_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(upload_error_label, LV_ALIGN_CENTER, 0, 110);
 
     create_wake_layer();
 
@@ -1055,7 +1186,7 @@ void app_main(void)
     {
         app_state_set_ready();
         bsp_display_lock(-1);
-        set_status_text("Ready");
+        set_status_text("Connecting to Wi-Fi");
         refresh_recording_controls();
         bsp_display_unlock();
     }
