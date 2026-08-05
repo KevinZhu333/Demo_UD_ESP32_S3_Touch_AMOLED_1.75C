@@ -191,8 +191,8 @@ authoritative namespace clear. This avoids inventing a global backlog count or
 claiming initial Ready/Complete for artifacts whose run is not the current UI
 session.
 
-Once the selected/reserved segment's Wi-Fi wait succeeds, any retryable SHA,
-WAV reopen/read, HTTP-client initialization/open/write/status/read, or ACK
+Once the selected/reserved segment's Wi-Fi wait succeeds, any retryable WAV
+snapshot load/hash, HTTP-client initialization/open/write/status/read, or ACK
 validation failure latches `Upload error` to its exact run ID and segment
 index. A pure disconnected Wi-Fi wait does not raise it. Reconnect, retry
 start, Stop, refresh, sleep/wake, and unrelated ACKs do not clear it; the same
@@ -204,14 +204,14 @@ and mutates `wifi_label`, `segment_count_label`, `upload_error_label`, or
 `status_label` only when its intended text differs. Event-driven status updates
 use the same comparison. This introduces no second UI cache and preserves the
 single synchronized recorder snapshot, exact upload-error identity, lifecycle
-counts, button gates, display sleep, and double-tap wake. The change is
-**Implemented / Unverified** as a throughput remediation. The label guard was
-physically loaded in `esp32s3-dev-498737775`, which passed 0 of 9 full segments
-for E8 and left B5 Not Established. That run established neither an E8
-improvement nor a B5/E8 correction. Redundant LVGL invalidation is therefore
-not the current leading explanation, although any smaller LVGL contribution
-remains unresolved. The newer per-write aggregate fields still have no
-physical samples.
+counts, button gates, display sleep, and double-tap wake. The label guard
+remains **Implemented / Unverified** as a throughput remediation. It was loaded
+in both `esp32s3-dev-498737775` and the later socket-diagnostic run
+`esp32s3-dev-489208792`; neither run established an E8 or B5 correction.
+Redundant LVGL invalidation is therefore not the current leading explanation,
+although any smaller LVGL contribution remains unresolved. The later run did
+physically populate the per-write aggregate fields; their bounded conclusions
+and distribution limits are adjudicated in Section 5.
 
 The lifecycle source paths compile. The pre-label run
 `esp32s3-dev-430086770` ended automatically on storage exhaustion. The
@@ -482,15 +482,19 @@ The first attempt selected after a filesystem scan reports that scan; a retry
 reports `filesystem_scan_performed=false` and zero scan time because the
 existing worker retries its reserved identity without rescanning.
 `retry_number` is zero for the first attempt at that selected segment and
-increments after each failed uploader attempt. WAV reads and socket writes are
-cumulative monotonic durations only, with no per-chunk records. The HTTP field
-covers client open and header setup, the response field covers response headers
-and matching-ACK validation, and acknowledgment cleanup includes all cleanup
-calls made without another POST. Total attempt time also captures time in
-unchanged stages such as the Wi-Fi wait and resource cleanup. These records do
-not change task priorities, Wi-Fi policy, HTTP buffers, chunks, timeouts or
-connection behavior, segment/PCM settings, uploader count/order, retry
-behavior, durability, acknowledgment cleanup, or storage-capacity semantics.
+increments after each failed uploader attempt. Snapshot-load WAV reads and
+socket writes are cumulative monotonic durations only, with no per-chunk
+records. `sha256_us` includes the single full-WAV load, hash updates, and copy
+into the PSRAM snapshot. `wav_fread_total_us` retains its established meaning
+as request-body FATFS reread time and is therefore zero with the snapshot
+design. The HTTP field covers client open and header setup, the response field
+covers response headers and matching-ACK validation, and acknowledgment cleanup
+includes all cleanup calls made without another POST. Total attempt time also
+captures time in unchanged stages such as the Wi-Fi wait and resource cleanup.
+These records do not change task priorities, Wi-Fi policy, HTTP buffers,
+chunks, timeouts or connection behavior, segment/PCM settings, uploader
+count/order, retry behavior, durability, acknowledgment cleanup, or
+storage-capacity semantics.
 `uploader_task_min_free_stack_bytes` is ESP-IDF's byte-valued task-lifetime
 minimum free stack, sampled after selection/reservation, SHA, HTTP open, body
 send, ACK parsing, and cleanup or failure release as those stages are reached.
@@ -501,9 +505,12 @@ The appended socket-write fields are a **measurement-only E8 diagnostic**.
 `socket_write_call_count` counts every existing
 `esp_http_client_write()` invocation, while
 `socket_write_completed_bytes` advances only after the existing exact-write
-success check. `socket_write_max_us` is the maximum single-call duration, and
-`socket_write_over_1s_count` counts calls strictly longer than the fixed,
-reporting-only `1,000,000 us` threshold. A zero
+success check. `socket_write_max_us` is the per-attempt maximum single-call
+duration, and `socket_write_over_1s_count` counts calls strictly longer than
+the fixed, reporting-only `1,000,000 us` threshold. These aggregates can prove
+that no call exceeded the threshold and can bound the minimum number of calls
+that contributed to an attempt's total; they cannot establish uniform or broad
+delay distribution across all calls. A zero
 `socket_write_failed_call_ordinal` means no write caused the attempt's existing
 negative-or-short failure branch; otherwise it is that one-based call number.
 `socket_write_last_return` preserves the signed result from the last attempted
@@ -512,14 +519,12 @@ return and is zero for a nonnegative return. The aggregates reuse the one
 elapsed-time sample already taken around each call and add no allocation,
 task, queue, cache, persistent state, or per-write log. They do not control a
 branch, write size, timeout, retry, connection, ordering, cleanup, UI, or
-lifecycle decision. This checkpoint is **Implemented / Unverified**: a build
-establishes only compilation, and a later physical run is required to populate
-the fields and supply any new E8 evidence. The available pre-commit build
-compiled the measurement-instrumented source, but its embedded project version
-remained parent identity `5d8b2df`; it therefore does not establish an
-exact-current-HEAD artifact identity for physical provenance. Before any later
-physical flash/run, artifacts must be freshly built from the then-current clean
-HEAD, with matching embedded identity and recorded ELF/BIN hashes.
+lifecycle decision. The fields are implemented and were physically populated
+for all eight successful retry-zero attempts in `esp32s3-dev-489208792`.
+Because no attempt exercised a negative return, negative-return `errno`
+preservation is **Not Exercised**. The diagnostic run does not verify the new
+snapshot correction; that implementation still requires a fresh exact-HEAD
+build and separately authorized physical run with matching provenance.
 
 ### E8 strong-RF diagnostic baseline
 
@@ -679,41 +684,76 @@ must narrowly reduce uploader file-I/O and transport call overhead. The writer,
 capture continuity, FATFS mount, and uploader stack are not the measured
 bottleneck in this run.
 
-The current narrow throughput correction preserves the required SHA-before-POST
-and request-body file passes, but replaces that 2,048-byte automatic scratch
-buffer with one task-lifetime 16,384-byte internal-DRAM allocation made before
-`seg_upload` starts. A 643,116-byte full WAV, including its 44-byte header, now
-requires 40 application-level `fread()` calls in each pass and 40 top-level
-`esp_http_client_write()` calls for the body, instead of 315 of each with the
-2,048-byte buffer. The same allocation is reused sequentially for SHA input,
-the POST body, and the bounded ACK response; the ACK remains limited to 2,048
-bytes and is explicitly NUL-terminated after receipt. Allocation failure blocks
-uploader startup, and task-creation failure frees the allocation. No large
-automatic task buffer or uploader-stack increase is introduced.
+The historical narrow 16 KiB-buffer correction replaced the 2,048-byte
+automatic scratch buffer with one task-lifetime 16,384-byte internal-DRAM
+allocation made before `seg_upload` starts. A 643,116-byte full WAV, including
+its 44-byte header, then required 40 application-level `fread()` calls in each
+of the SHA and request-body passes and 40 top-level
+`esp_http_client_write()` calls, instead of 315 of each with the 2,048-byte
+buffer. The same internal allocation remained bounded to a 2,048-byte ACK and
+was explicitly NUL-terminated after receipt. In that optimized ESP-IDF 6.0.2
+ELF, `upload_segment_file` remained inlined into `upload_task`; the enclosing
+fixed frame was 2,064 bytes, 1,744 bytes smaller than the checkpoint frame of
+3,808 bytes. The historical correction and the single E8-pass run below remain
+valid evidence for that earlier firmware, without implying repeatability.
 
-In the optimized ESP-IDF 6.0.2 ELF, `upload_segment_file` remains inlined into
-`upload_task`; the enclosing fixed frame is 2,064 bytes, 1,744 bytes smaller
-than the checkpoint frame of 3,808 bytes. This statically preserves the stack
-safety design but does not establish a new physical watermark.
+The current correction retains that 16,384-byte internal scratch and adds one
+task-lifetime PSRAM snapshot whose capacity is derived from configuration with
+wide compile-time arithmetic:
+
+```text
+target PCM = CONFIG_AUDIO_SEGMENT_SECONDS * 64,000
+maximum normal PCM = ceil(target PCM / 4,096) * 4,096
+snapshot capacity = 44 + maximum normal PCM
+```
+
+For the agreed 10-second configuration, those values are 640,000 bytes,
+643,072 bytes, and 643,116 bytes. Compile-time assertions require the target,
+WAV uint32 fields, `size_t`, and the HTTP client's signed `int` content length
+to fit. A finalized file whose metadata or actual length exceeds the bound is
+retained unchanged as the lowest-index namespace blocker; it is never
+truncated, deleted, skipped, partially uploaded, or sent through the former
+streaming path.
+
+After reservation validation, every POST attempt opens the finalized WAV for
+one bounded full-file pass. Each at-most-16,384-byte read updates SHA-256 and
+copies the same bytes into the correct PSRAM offset. The file must provide
+exactly `44 + data_bytes` bytes without stream or close error and is closed
+before HTTP initialization. The immutable snapshot is then copied a bounded
+slice at a time into the internal scratch for the unchanged
+`esp_http_client_write()` call. A current full WAV therefore remains one POST
+with content length 643,116 bytes, 40 top-level writes, and 643,116 completed
+bytes on exact success, but it has no request-body FATFS reread. Every failed
+POST or released/reacquired reservation reloads and re-hashes the file; stale
+snapshot contents are never trusted across attempts. ACK parsing continues to
+use only the internal scratch.
 
 The Start capacity probe retains its preceding 2,048-byte requirement under a
-separate constant. The two full-file SHA and request-body passes, HTTP settings,
-receiver and metadata contract, FIFO selection, active-WAV exclusion,
-reservation validation, retry identity, matching-ACK validation, and ACK-driven
-cleanup are unchanged. The recurring header-buffer messages remain outside this
-correction: header setup averaged only `0.207 s` and every checkpoint attempt
-completed with `ESP_OK`.
-The buffer correction is implemented and physically verified for E8 in the
-single normal-Wi-Fi run below. Its one-run timing margin must not be generalized
-into a repeatability or wider-network claim.
+separate constant. HTTP settings, receiver and metadata contract, FIFO
+selection, active-WAV exclusion, reservation validation, retry identity,
+matching-ACK validation, and ACK-driven cleanup are unchanged. The task-lifetime
+snapshot is allocated only with 8-bit PSRAM capability, without DMA or an
+internal/default-memory fallback, after the existing 4 MiB capture ring and
+capture-critical objects exist. Scratch, snapshot, or task-creation failure
+frees every allocation from that startup attempt, clears the context, leaves
+the uploader unstarted, and does not touch pending artifacts. No per-attempt
+allocation, second task, queue, protocol, or fallback path is added. This
+E8/J5 correction is **Implemented / Unverified** and does not establish B5,
+J5, E8, or K6 without a separately authorized physical run.
+
+Prior diagnostics reported approximately 2,726,348 bytes of free PSRAM and a
+2,686,976-byte largest block. The 643,116-byte snapshot is about 23.6% of that
+prior free amount. This is feasibility evidence only: allocation success,
+fragmentation behavior, and remaining capture/uploader headroom require
+physical verification on the new build.
 
 The closed-file and retry paths and the 8-slot/32,768-byte writer bound remain
 **implemented in source**. With no ring wrap and successful full-batch capacity
 checks, a normal full segment uses nineteen 8-slot direct PSRAM appends and one
 5-slot boundary remainder. The separate 65,536-byte storage reserve is
 unchanged. Replacing SPIFFS with one wear-levelled FATFS volume was the
-preceding storage correction. The current uploader-buffer change alters
-neither that batching state machine nor the writer.
+preceding storage correction. The current snapshot change alters neither that
+batching state machine nor the writer.
 
 ### E8 16 KiB uploader-buffer physical verification
 
@@ -879,7 +919,8 @@ Unverified** as a throughput remediation and was physically loaded in
 remained Not Established, and the run established neither an E8 improvement
 nor a B5/E8 correction. Redundant LVGL invalidation is not the current leading
 explanation, although any smaller LVGL contribution remains unresolved. The
-new per-write aggregate fields remain without physical samples.
+later socket-diagnostic run physically populated the per-write aggregates;
+their limited distribution conclusions are recorded below.
 
 ### Post-label UI-lifecycle rerun
 
@@ -977,6 +1018,89 @@ ACK was not observed, so E9 and G5 remain Not Established. The conditional
 second session was not run because this run's explicit authorization
 conditions failed; this is not a general AGENTS/spec requirement that a
 primary run must be clean.
+
+### Socket-write diagnostic run and snapshot motivation
+
+The authoritative sanitized diagnostic is
+`device-audio-segments/evidence/socket-write-diagnostic-20260805T084432Z` for
+run `esp32s3-dev-489208792`. Its sealed 42-entry manifest verifies completely
+with SHA-256
+`57409f6a8eeef250b165b5e5fb8837d200a3148c8d22e44d98c933a14d56186f`.
+This preserved bundle is the provenance source for the adjudication below; it
+was not modified or regenerated by the snapshot implementation step.
+
+The session delivered seven full segments and one nonempty 4.288-second final
+partial. Device lifecycle, receiver, and cleanup records contain exact FIFO
+indexes 1 through 8. All eight attempts succeeded at retry zero and every
+segment received a matching ACK and cleanup event. The uploader task-lifetime
+minimum free stack was 3,892 bytes. Device records report zero local gaps and
+zero storage overflows, and there was no Wi-Fi disconnect, panic, or reset from
+Start through final cleanup. K4 listening was reported by the operator with no
+findings. Eight nonfatal error-level `HTTP_HEADER` small-buffer messages were
+observed even though every attempt returned `ESP_OK` and received its matching
+ACK.
+
+E8 nevertheless failed: only one of seven full segments received its matching
+ACK in less than 10 seconds. The seven full finalize-to-ACK intervals were
+10.476, 15.801, 21.296, 25.751, 25.675, 17.859, and 9.986 seconds. Across all
+seven full segments, the current means were:
+
+| Existing stage | Mean time |
+| --- | ---: |
+| Filesystem scan | `1.586676 s` |
+| Reservation validation | `1.086702 s` |
+| SHA/full-file read | `1.056010 s` |
+| FATFS request-body reread | `3.248594 s` |
+| Socket writes | `1.979499 s` |
+| ACK-driven local cleanup | `0.652623 s` |
+| **Total attempt** | **`10.111888 s`** |
+
+The recording-correlated contrast is stronger than the seven-segment mean. For
+recording indexes 1 through 4, filesystem scan, reservation, SHA/read, and
+request-body reread averaged `2.005473 s`, `1.766399 s`, `1.203408 s`, and
+`5.374164 s`, respectively: `10.349445 s` combined. Socket writes averaged
+`2.270672 s`, pre-ACK service averaged `13.303 s`, and total including cleanup
+averaged `14.227071 s`. For full indexes 6 and 7, whose complete service was
+after Stop, the combined filesystem-oriented mean was `0.132064 s`, socket
+writes averaged `1.676162 s`, pre-ACK service averaged `2.040 s`, and total
+including cleanup averaged `2.340073 s`.
+
+This establishes recording-correlated wall-clock inflation in uploader
+filesystem stages, but it does not distinguish FATFS/internal-flash
+serialization from preemption by the priority-5 writer and therefore does not
+prove a low-level root cause. Conditionally subtracting only the measured
+second request-body read from the recording indexes 1 through 4 projects
+pre-ACK service near `7.929 s` and total service near `8.853 s`. That is only
+arithmetic motivation for the snapshot experiment: it excludes the new memory
+copy, run-to-run timing variation, allocation behavior, and physical
+confirmation.
+
+The socket aggregates prove that no top-level write call exceeded one second
+and provide a per-attempt maximum; they do not prove a uniform or broadly
+distributed delay across all calls. For slow attempts 1 through 4, the maximum
+individual call ranged from 195.4 to 713.7 ms, while the lower-bound numbers of
+calls contributing to each total were 8, 8, 4, and 10. Because every attempt
+succeeded at retry zero, negative-return `errno` preservation was **Not
+Exercised**.
+
+Pending count reached 3 and had already failed K6 23.599 seconds before Stop.
+The late Stop allowed the peak to rise to 4; it did not cause the initial K6
+failure. All eight segments nevertheless drained and cleaned safely after
+Stop: pending reached zero after 7.745 seconds and final cleanup completed after
+8.063 seconds. The final partial therefore passed K7 while the peak condition
+made K6 fail.
+
+The run-level adjudication is:
+
+| Result | Requirements or gates |
+| --- | --- |
+| **Pass** | E5, E7, F2, K2, K3, K4, K5, K7, uploader stack gate, and applicable socket-field population/invariants |
+| **Pass with qualification** | F1 and F5 only as run-scoped retention/no-loss support |
+| **Fail** | E8, K6, and the safe bounded-backlog objective |
+| **Not Established / out of scope** | B5, K1, K8, K9, recovery/fault injection, second session, and overall demo completion |
+
+This run motivates the bounded snapshot correction but does not physically
+verify it and does not establish B5, J5, E8, K6, or overall completion.
 
 ## 6. HTTP request and acknowledgment contract
 
@@ -1267,13 +1391,17 @@ J5 correction for the measured storage-stall defect, not a general memory or
 power optimization.
 
 When upload startup is requested after those recorder resources exist, firmware
-allocates exactly 16,384 bytes from 8-bit internal DRAM before creating
-`seg_upload` and passes that allocation as the task's lifetime I/O buffer. An
-allocation failure returns `ESP_ERR_NO_MEM` without starting the task; a task
-creation failure frees the allocation. The eternal uploader task reuses the
-same buffer and does not grow its fixed 8,192-byte stack. This bounded E8/J5
-change addresses the measured call-heavy uploader path and introduces no
-fallback allocation or second worker.
+allocates exactly 16,384 bytes from 8-bit internal DRAM and the derived
+643,116-byte snapshot from 8-bit PSRAM before creating `seg_upload`. A small
+task-lifetime context provides both buffers to that single worker. Neither
+allocation requests DMA capability or permits fallback to default/internal
+memory. If either allocation or task creation fails, every allocation from that
+startup attempt is freed, the context and task handle remain clear, the task is
+not marked started, and `ESP_ERR_NO_MEM` is returned without touching a pending
+artifact. The eternal uploader reuses both buffers and retains its fixed
+8,192-byte stack; no shutdown/free-while-running path is added. This bounded
+E8/J5 change addresses the measured recording-correlated uploader filesystem
+cost and introduces no per-attempt allocation, fallback, or second worker.
 
 B5 remains **Implemented / Unverified** at the complete-requirement level. The
 source-backed table establishes the configured/requested ordering: priority-7
@@ -1326,11 +1454,14 @@ eight open files, covering the active writer, uploader, directory scan, and
 metadata operations that may overlap. FATFS hot-I/O buffers use internal RAM
 to prioritize storage throughput for E8.
 
-The uploader likewise owns one fixed 16,384-byte internal-DRAM I/O buffer for
-its lifetime. Each full 16,384-byte application chunk corresponds to four
-configured 4,096-byte FATFS sectors, reducing full-WAV SHA and body pass call
-counts while avoiding a large stack object or PSRAM destination. The separately
-bounded ACK uses only the first 2,048 bytes of that allocation.
+The uploader owns one fixed 16,384-byte internal-DRAM I/O buffer and one derived
+643,116-byte PSRAM snapshot for its lifetime. Each full 16,384-byte load chunk
+corresponds to four configured 4,096-byte FATFS sectors, updates SHA, and is
+copied into the snapshot during the single full-WAV pass. Body slices return
+through the internal buffer for the unchanged network call path; the separately
+bounded ACK uses only the first 2,048 bytes of that internal allocation. The
+snapshot capacity remains derived from `CONFIG_AUDIO_SEGMENT_SECONDS` and the
+whole-slot rotation rule rather than a rounded KiB limit.
 
 Upload is enabled only when SSID, password, endpoint, and token are all present.
 The current same-LAN URL is configuration, not a second protocol. Public
@@ -1387,7 +1518,7 @@ reservations at run start. Use these reproducible procedures:
 | Check | Procedure and pass condition |
 | --- | --- |
 | B5 | Inspect the live task list and startup log: capture is priority 7, the PSRAM writer is priority 5, capture remains strictly above every application-controlled display, command, network-orchestration, and upload task, and I2S plus the exact 4 MiB PSRAM ring, recorder synchronization, writer, and capture task initialize before uploader/network startup. During concurrent display, rotation, and upload load, observe no I2S read, ring allocation/publication, writer, recorder, or capture-task failure. The terminal same-run metadata/summary must report `local_gap_count == 0` and `storage_overflow_count == 0`; repeat the K4 and K5 checks under that load. |
-| E8 | For each nominal full segment in the normal-Wi-Fi run, pair the same-run/index `segment_event=finalized` and `segment_event=acked` records. Subtract their `event_monotonic_ms` values; every finalize-to-matching-ACK interval is less than 10 seconds. Preserve the matching writer-segment and uploader-attempt aggregate records to identify which existing stages consumed the interval; those records diagnose but do not replace the pass condition. For each uploader attempt, retain the bounded socket-write call count, exact-success completed bytes, single-call maximum, reporting-only over-1-second count, failure ordinal, last signed return, and negative-return `errno`; compare their internal consistency without treating them as a timeout or behavior gate. With the 16,384-byte internal uploader buffer, exercise SHA, POST, matching ACK, and cleanup; require every emitted task-lifetime `uploader_task_min_free_stack_bytes` minimum to remain at least 2,048 bytes, record allocation success and the existing internal-heap diagnostics without imposing a new heap threshold, and retain the same ordering, retry, and cleanup evidence. |
+| E8 | For each nominal full segment in the normal-Wi-Fi run, pair the same-run/index `segment_event=finalized` and `segment_event=acked` records. Subtract their `event_monotonic_ms` values; every finalize-to-matching-ACK interval is less than 10 seconds. Preserve the matching writer-segment and uploader-attempt aggregate records to identify which existing stages consumed the interval; those records diagnose but do not replace the pass condition. For each uploader attempt, retain the bounded socket-write call count, exact-success completed bytes, single-call maximum, reporting-only over-1-second count, failure ordinal, last signed return, and negative-return `errno`; compare their internal consistency without treating them as a timeout or behavior gate, and do not infer call-delay distribution beyond the recorded maxima and defensible lower bounds. With the 16,384-byte internal scratch and derived 643,116-byte PSRAM snapshot, record both allocation successes plus internal/PSRAM free and largest-block diagnostics; require a current full WAV to use one 643,116-byte POST, 40 writes, 643,116 completed bytes, and zero request-body `wav_fread_total_us`. Exercise load/hash, POST, matching ACK, cleanup, and retry reload behavior; require every emitted task-lifetime `uploader_task_min_free_stack_bytes` minimum to remain at least 2,048 bytes and repeat the B5 loaded capture/listening gates without imposing a new arbitrary heap threshold. |
 | G5 / E9 | While Wi-Fi remains connected and capture continues, inject representative retryable failures after the Wi-Fi gate: SHA/WAV access, HTTP-client initialization/open/write/status/read, and mismatched ACK. For each, the WAV and canonical sidecar remain, the pending count stays nonzero, and `Upload error` appears without leaving the current lifecycle state. Record the bound run/index; reconnect, retry start, Stop, refresh, sleep/wake, and an unrelated ACK must not clear it. The same run/index matching ACK must clear it before cleanup, and a pure disconnected Wi-Fi wait must not raise it. The source path is implemented; this fault-injection procedure remains physically unverified. |
 | F7 | Before K8, use the boot `esp_vfs_fat_info()` record to verify usable free space is at least 5,210,464 bytes and inspect that no segment artifacts or reservations pre-exist. Raw partition size is not a pass condition; K8 is the deciding live capacity test. |
 | K1 | In the primary run, the same-run `session_event=stop_boundary` reports `session_duration_ms >= 120000`, with no intervening session stop or restart. |
@@ -1438,25 +1569,27 @@ evidence and every K1-K9 condition needs physical-board evidence.
 ## 12. Current implementation status and known gaps
 
 The overall demo remains **Partial / Unverified**. The bounded uploader
-write-call measurement checkpoint is **Implemented / Unverified**; compilation
-does not provide physical E8 evidence.
+snapshot correction is **Implemented / Unverified**. The preceding diagnostic
+run supports the experiment but does not physically verify the changed code or
+provide a new E8, K6, B5, or J5 pass.
 
 | Area | Status | Evidence or gap |
 | --- | --- | --- |
-| Board, display, microphone/I2S, wear-levelled FATFS initialization | **Implemented / Unverified** | Post-label run `esp32s3-dev-498737775` used clean `5d8b2df` firmware and ordinary flash without writing storage. From candidate Start through final cleanup it had no panic or reset/reboot, but one natural disconnect occurred after Stop; the earlier pre-flash USB reset remains outside that narrower claim. K9 was not established. |
+| Board, display, microphone/I2S, wear-levelled FATFS initialization | **Implemented / Unverified** | Socket-diagnostic run `esp32s3-dev-489208792` had no Wi-Fi disconnect, panic, or reset from Start through final cleanup and reported zero gaps/overflows, but it predates the snapshot correction and did not establish B5 or K9. |
 | PSRAM ring and writer startup | **Implemented / Unverified** | The post-label run exercised the 4 MiB ring and priority-5 writer across ten segments; ring high-water was 21/1,024 and mean full cadence was 10.042250 seconds. Complete live-task evidence remains unavailable. |
 | PCM WAV creation, Stop boundary, and nominal 10-second rotation | **Implemented / Unverified** | The post-label run produced nine 10.048-second full segments plus one 9.024-second operator-Stop partial, exact receiver indexes 1 through 10, a 6 ms device/receiver duration difference, and passing K4 listening. The Stop was materially late under the run-specific instruction; exact sample-level F8 behavior remains unverified. |
 | STA Wi-Fi, status, and Start gate | **Implemented / Unverified** | Event-driven connection/reconnect and both Start command layers remain implemented. E3 passed through observed post-flash Connecting-disabled then Connected/Ready-enabled states; G3 remains Not Established because the controlled Offline presentation was not observed. |
-| Capture priority / B5 | **Implemented / Unverified** | Static configured/requested ordering remains correct. The post-label run had zero terminal gap/overflow counters, 21/1,024 ring high-water, no capture/writer failure, and passing K4 under active upload work, but it could not prove both `swdraw` workers live and K5 failed. B5 remains Not Established; the loaded label guard is not a fix claim. |
+| Capture priority / B5 | **Implemented / Unverified** | Static configured/requested ordering remains correct. Socket-diagnostic run `esp32s3-dev-489208792` passed K4 and K5 with zero terminal gap/overflow counters while uploads overlapped recording, but it did not include the required live-task proof and predates the added PSRAM allocation. B5 remains Not Established and is a mandatory snapshot-regression gate. |
 | Storage/ring failure / F6 | **Implemented / Unverified** | Source behavior and historical storage-exhaustion support remain, but the post-label run stopped before storage exhaustion and does not establish F6. Wider board fault coverage remains unverified. |
-| Sequential upload and closed-file isolation | **Implemented / Unverified** | One worker retained and eventually delivered/cleaned exact indexes 1 through 10 in FIFO order. Segment 1's four attempts head-of-line blocked all later dispatch; E7 passed, while targeted active/unfinished-file exclusion remains unverified. |
-| E8 uploader diagnostics | **Implemented / Unverified** | Historical run `esp32s3-dev-130129668` remains a valid earlier-firmware E8 pass. Pre-label `7c683ae` passed 0 of 12 full segments; post-label `5d8b2df` passed 0 of 9 full segments, with segment 1 stalled across three failed write attempts before rapid post-reassociation recovery. The appended per-call aggregates are measurement-only and have no physical samples yet. |
-| Finalized retention / F1 | **Partial / Unverified** | The post-label run gives qualified run-scoped support: every finalized index 1 through 10 remained through failures until matching ACK and cleanup. The prior panic-reboot result still leaves pre-ACK reboot readability and filesystem/power-loss durability incomplete. |
-| ACK-driven deletion / F2 | **Implemented** | Matching ACK invokes WAV-first sidecar cleanup; the post-label run emitted exact cleanup-complete indexes 1 through 10 and F2 passed. Cleanup-failure retry without reposting remains statically implemented but physically untested. |
+| Sequential upload and closed-file isolation | **Implemented / Unverified** | One worker delivered and cleaned exact retry-zero FIFO indexes 1 through 8 in `esp32s3-dev-489208792`; E7 passed. The snapshot path retains lowest-index selection and active-WAV exclusion, but oversized-file retention and retry reload still need physical fault testing. |
+| E8 uploader diagnostics and snapshot | **Implemented / Unverified** | Historical run `esp32s3-dev-130129668` remains a valid earlier-firmware E8 pass. Socket-diagnostic run `esp32s3-dev-489208792` populated every aggregate and passed only 1 of 7 full E8 samples; no call exceeded one second, but the fields do not establish broad distribution. The derived snapshot removes only the request-body FATFS reread and is not physically tested. |
+| Uploader PSRAM allocation | **Implemented / Unverified** | Source allocates one derived 643,116-byte snapshot after the 4 MiB ring plus one retained 16,384-byte internal scratch, with fail-closed startup cleanup. Prior free/largest PSRAM measurements support feasibility only; allocation success, fragmentation, and remaining headroom are unverified. |
+| Finalized retention / F1 | **Partial / Unverified** | Socket-diagnostic run `esp32s3-dev-489208792` gives qualified run-scoped support: every finalized index 1 through 8 remained until matching ACK and cleanup. The prior panic-reboot result still leaves pre-ACK reboot readability and filesystem/power-loss durability incomplete. |
+| ACK-driven deletion / F2 | **Implemented** | Matching ACK invokes WAV-first sidecar cleanup; the socket-diagnostic run emitted exact cleanup-complete indexes 1 through 8 and F2 passed. Cleanup-failure retry without reposting remains statically implemented but physically untested. |
 | Retry metadata and interrupted commit recovery | **Implemented / Unverified** | Canonical metadata is write-once, retries update RAM/headers, and a valid temporary sidecar can be promoted; failure/reboot behavior needs physical proof. |
-| Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | The post-label run gives qualified run-scoped F5 no-loss support through exact indexes 1 through 10 with no missing, duplicate, reordered, or checksum-invalid artifact. Scanning/recovery and non-formatting mount failure exist, but wider power-loss/filesystem durability and F3 remain unresolved. |
+| Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | The socket-diagnostic run gives qualified run-scoped F5 no-loss support through exact indexes 1 through 8. Scanning/recovery and non-formatting mount failure exist, but recovery/fault injection was out of scope and wider power-loss/filesystem durability plus F3 remain unresolved. |
 | Sixty-second outage capacity / F7 | **Partial / Unverified** | The checkpoint's empty FATFS reported `7,237,632` usable free bytes, passing the `5,210,464`-byte K8 precondition. The 60-second outage/catch-up run is explicitly deferred and was not performed. |
-| Lifecycle evidence | **Implemented / Unverified** | Post-label run `esp32s3-dev-498737775` passed E3, E7, F2, G4, G7, K2, K3, K4, and the uploader stack gate; E5 and F1/F5 have only the stated qualifications. It failed E8, K1, K5, K6, K7, and the requested primary lifecycle. B5, E9, F6, G3, G5, G6, G9, K8, K9, and the conditional second session remain Not Established. |
+| Lifecycle evidence | **Implemented / Unverified** | Socket-diagnostic run `esp32s3-dev-489208792` passed E5, E7, F2, K2-K5, K7, uploader stack, and socket invariants; F1/F5 passed only with run-scoped qualification. It failed E8, K6, and safe bounded backlog. B5, K1, K8, K9, recovery/fault injection, second session, and overall completion remain Not Established or out of scope. |
 | Minimal receiver | **Implemented** | Route, fail-closed token validation, idempotence, artifacts, summaries, conflict handling, and the injective/path-safe run-directory mapping with exact identity and length checks are receiver-tested. |
 | Start/Stop-only interface | **Implemented** | No Play or local playback path remains. |
 | Wi-Fi status and upload counts | **Implemented / Unverified** | E3 and G4 passed in the post-label run. Connecting/Connected, Recording, stopped-uploading counts, and final 10/0 counts were observed; controlled Offline was not, and G3/G5 remain Not Established. |
@@ -1479,6 +1612,7 @@ does not provide physical E8 evidence.
 | Nominal 10-second whole-buffer segments | Frequent feedback without splitting admitted buffers | Current full segments are 10.048 seconds; may cut through words |
 | Fixed 4 MiB PSRAM ring with one bounded-batch writer | Removes filesystem latency from priority-7 capture, reduces append overhead, and absorbs ordinary uploader contention | Reserves 4 MiB for the demo and may wait for up to 8 published slots during recording |
 | One sequential uploader with advisory wake queue | Authoritative lowest-index ordering and simple ownership | No parallel upload acceleration |
+| One bounded task-lifetime uploader snapshot | Removes the measured request-body FATFS reread while preserving the internal-buffer socket path | Reserves 643,116 bytes of PSRAM at the current configuration; allocation/headroom and throughput need physical verification |
 | Wear-levelled FATFS plus metadata sidecars | Reboot-visible queue, two FAT copies, and a bounded 60-second budget without another service | Conversion is destructive; usable-space boot proof, power-loss evidence, and K8 remain |
 | Filesystem FastAPI receiver | Easy inspection and playback | One-device demo only; no production retention or scaling |
 | Shared demo token | Minimal access boundary | Not user authentication or production security |
@@ -1494,10 +1628,10 @@ requirements.
 | A1, A2 | Sections 2, 3, 11 | Explicit Start/Stop and session-level lifecycle are implemented; session Complete is not overall demo completion, and end-to-end proof remains incomplete |
 | A3, A5 | Sections 1, 13 | Implemented as scope guardrails |
 | A4 | Sections 1, 2, 11 | Supported board completed the corrected FATFS capture/upload run; remaining acceptance evidence is incomplete |
-| B1, B3, B4 | Sections 4, 11 | Historical corrected-run listening remains preserved; post-label run `esp32s3-dev-498737775` also passed K4 across all nine boundaries with no findings, and the stereo PCM path remains |
+| B1, B3, B4 | Sections 4, 11 | Historical corrected-run listening remains preserved; socket-diagnostic run `esp32s3-dev-489208792` also passed K4 with no operator findings, and the stereo PCM path remains |
 | B2 | Sections 1, 4, 6 | Implemented 16 kHz, PCM16, two-channel path |
-| B5 | Sections 4, 5, 9, 11, 12 | Configured/requested source ordering remains implemented. Post-label run `esp32s3-dev-498737775` had zero terminal gap/overflow counts, no capture/writer failure, 21/1,024 ring high-water, and passing K4 under active upload work, but it lacks live-task proof and K5 failed; B5 remains Not Established |
-| B6, B7 | Sections 4, 9, 11 | Historical evidence remains preserved, and post-label K4 listening found no gap, corruption, or repetition across all nine exact ordered boundaries; exact sample-level F8 proof remains open |
+| B5 | Sections 4, 5, 9, 11, 12 | Configured/requested source ordering remains implemented. Socket-diagnostic run `esp32s3-dev-489208792` had zero terminal gap/overflow counts and passed K4/K5 under upload load, but it lacks live-task proof and predates the snapshot allocation; B5 remains a mandatory Not Established regression gate |
+| B6, B7 | Sections 4, 9, 11 | Historical evidence remains preserved, and socket-diagnostic K4 listening reported no findings across the exact ordered run; exact sample-level F8 proof remains open |
 | B8 | Sections 1, 13 | Implemented by absence of DSP |
 | C1, C5 | Sections 1, 4, 13 | Implemented uncompressed first proof |
 | C2, C3, C4 | Sections 1, 13 | Future gates only; no codec is present |
@@ -1507,16 +1641,16 @@ requirements.
 | D6 | Sections 4, 6, 8 | The post-label operator Stop produced and delivered nonempty 9.024-second/577,536-byte final partial index 10; its late procedural timing does not establish exact sample-level admission-boundary behavior |
 | E1, E2 | Sections 5, 10 | Implemented STA auto-connect configuration |
 | E3 | Sections 3, 5, 12 | Implemented/unverified overall; post-label observation passed E3 with Connecting/Start-disabled followed by Connected/Ready/Start-enabled |
-| E4, E5, E7 | Sections 4, 5, 8, 9 | Post-label active socket-write work overlapped continued recording, supporting E5 without a pre-Stop ACK; exact FIFO ACK/cleanup indexes 1..10 pass E7. E4 outage behavior remains unverified and K8 is unrun |
+| E4, E5, E7 | Sections 4, 5, 8, 9 | Socket-diagnostic run `esp32s3-dev-489208792` passed E5 and E7 with ACKs during continued recording and exact FIFO indexes 1..8. E4 outage behavior remains unverified and K8 is unrun |
 | E9 | Sections 3, 4, 5, 8, 11 | Exact-identity retry/error source paths remain implemented. The post-label run visually showed `Upload error` after Stop and no error after drain, but persistence through the exact ACK was not continuously observed and the fault matrix was unrun; E9 remains Not Established |
 | E6 | Sections 2, 6 | Implemented HTTP POST only |
-| E8 | Sections 4, 5, 11, 12 | Historical run `esp32s3-dev-130129668` passed for earlier firmware; pre-label `7c683ae` passed 0 of 12 full segments and post-label `5d8b2df` passed 0 of 9 full segments. The new bounded per-call socket-write aggregates are measurement-only, preserve behavior, and remain physically unpopulated |
+| E8 | Sections 4, 5, 11, 12 | Historical run `esp32s3-dev-130129668` passed for earlier firmware. Socket-diagnostic run `esp32s3-dev-489208792` populated every bounded per-call aggregate but passed only 1 of 7 full segments; the snapshot correction is Implemented / Unverified and is not an E8 pass claim |
 | E10 | Sections 2, 10 | Same-LAN HTTP implemented; public use requires HTTPS |
-| F1 | Sections 4, 6, 8, 12 | Partial/unverified; the post-label run provides only qualified run-scoped retention support for exact indexes 1..10 through failures, ACKs, and cleanup, while wider power-loss durability remains incomplete |
-| F2 | Sections 6, 8, 12 | Implemented WAV-first acknowledgment-driven cleanup; post-label exact cleanup indexes 1..10 pass F2, while cleanup-failure retry remains physically untested |
+| F1 | Sections 4, 6, 8, 12 | Partial/unverified; the socket-diagnostic run provides only qualified run-scoped retention support for exact indexes 1..8 through ACK and cleanup, while wider power-loss durability remains incomplete |
+| F2 | Sections 6, 8, 12 | Implemented WAV-first acknowledgment-driven cleanup; socket-diagnostic exact cleanup indexes 1..8 pass F2, while cleanup-failure retry remains physically untested |
 | F3 | Sections 5, 8, 12 | Partial/unverified; canonical/tmp recovery and non-formatting FATFS mount failure exist, but the observed post-panic zero-free-space state and failed SHA leave filesystem-wide corruption recovery unresolved |
 | F4 | Section 8 | Intentional demo limitation |
-| F5 | Sections 4, 5, 8, 12 | Partial/unverified; the post-label run provides only qualified run-scoped no-loss support for indexes 1..10, while observed post-panic FATFS corruption leaves wider power-loss/filesystem preservation incomplete |
+| F5 | Sections 4, 5, 8, 12 | Partial/unverified; the socket-diagnostic run provides only qualified run-scoped no-loss support for indexes 1..8, while observed post-panic FATFS corruption leaves wider power-loss/filesystem preservation incomplete |
 | F6 | Sections 8, 12 | Implemented/unverified; historical `esp32s3-dev-430086770` provides qualified storage-exhaustion support, but the post-label run did not exercise exhaustion and F6 is Not Established there |
 | F7 | Sections 8, 11, 12 | Partial/unverified; the FATFS boot usable-space precondition passed at 7,237,632 bytes, but K8's 60-second outage/catch-up run is deferred and remains unrun |
 | F8 | Sections 3, 4, 8 | Exact mutex-protected PSRAM publication boundary, writer drain, discard-only I2S, and non-LVGL Stop command path are implemented; Stop/final-partial timing has physical support, while exact sample evidence remains incomplete |
@@ -1535,9 +1669,9 @@ requirements.
 | I4 | Sections 6, 10, 11 | Implemented demo-token boundary with fail-closed receiver tests |
 | I5, I6 | Sections 3, 4, 8 | Explicit Start/Stop plus awake Recording/local-recording presentation are implemented; corrected-run Stop/final-partial delivery has physical support, while exact publication-boundary and new-UI evidence remain incomplete |
 | I7, I8 | Sections 7, 10 | Implemented raw-audio/manual-retention demo boundary |
-| J1, J2, J3, J5 | Sections 1, 5, 9, 13 | Fixed scope constraints; the label guard and bounded socket-write aggregates add no task, allocation, persistent state, or broader memory/power optimization. The new fields are diagnostic only and remain physically unverified |
-| J4 | Sections 5, 11 | The post-label run supplies physical microphone, Wi-Fi, and overlapping upload-work evidence, but B5 remained Not Established and E8/K5 failed; wider hardware acceptance remains incomplete |
-| K1, K2, K3, K4 | Section 11 | Post-label run `esp32s3-dev-498737775` failed K1 at 99.462 seconds, passed K2 with exact indexes 1..10, passed K3 with a 6 ms duration difference, and passed K4 across all nine boundaries |
-| K5, K6, K7 | Sections 5, 8, 11 | Post-label K5 failed because no ACK preceded Stop; K6 failed with peak pending 10 and zero 120.266 seconds after Stop; K7 failed because the 9.024-second final partial ACK was also 120.266 seconds after Stop |
+| J1, J2, J3, J5 | Sections 1, 5, 9, 13 | Fixed scope constraints; measured recording-correlated uploader cost authorizes the bounded snapshot experiment under J5. Its single derived allocation adds no task, protocol, queue, or broader memory/power architecture, but J5 remains unverified pending physical allocation/headroom and B5 regression evidence |
+| J4 | Sections 5, 11 | Socket-diagnostic run `esp32s3-dev-489208792` supplies physical microphone, Wi-Fi, and concurrent ACK/upload evidence, but B5 remained Not Established and E8/K6 failed; wider hardware acceptance remains incomplete |
+| K1, K2, K3, K4 | Section 11 | Socket-diagnostic run `esp32s3-dev-489208792` did not establish K1; it passed K2 and K3 with exact indexes 1..8 and passed K4 with no operator findings |
+| K5, K6, K7 | Sections 5, 8, 11 | Socket-diagnostic K5 and K7 passed. K6 failed because pending reached 3 before the late Stop and peaked at 4, although it returned to zero 7.745 seconds after Stop and cleanup completed at 8.063 seconds |
 | K8 | Sections 5, 8, 11, 12 | The usable-space precondition passed at 7,237,632 bytes; the separate 60-second outage/catch-up run is explicitly deferred, unrun, and unverified |
 | K9 | Sections 3, 11, 12 | Wake path and synchronized change-sensitive state/count refresh are implemented, but the controlled post-label procedure was not performed; K9 remains Not Established |

@@ -3,6 +3,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +67,22 @@ _Static_assert(SEGMENT_WRITER_MAX_BATCH_BYTES == 32768,
 #define CHANNELS 2
 #define BITS_PER_SAMPLE 16
 #define BYTES_PER_SECOND (SAMPLE_RATE * CHANNELS * (BITS_PER_SAMPLE / 8))
+#define SEGMENT_TARGET_PCM_BYTES \
+    ((uint64_t)CONFIG_AUDIO_SEGMENT_SECONDS * (uint64_t)BYTES_PER_SECOND)
+#define SEGMENT_MAX_NORMAL_PCM_BYTES \
+    (((SEGMENT_TARGET_PCM_BYTES + (uint64_t)PCM_RING_SLOT_BYTES - 1ULL) / \
+      (uint64_t)PCM_RING_SLOT_BYTES) * \
+     (uint64_t)PCM_RING_SLOT_BYTES)
+#define SEGMENT_UPLOAD_SNAPSHOT_BYTES \
+    ((uint64_t)WAV_HEADER_SIZE + SEGMENT_MAX_NORMAL_PCM_BYTES)
+_Static_assert(SEGMENT_TARGET_PCM_BYTES <= UINT32_MAX,
+               "Configured segment target exceeds recorder byte counters");
+_Static_assert(SEGMENT_MAX_NORMAL_PCM_BYTES <= UINT32_MAX - 36ULL,
+               "Maximum normal PCM exceeds WAV uint32_t fields");
+_Static_assert(SEGMENT_UPLOAD_SNAPSHOT_BYTES <= (uint64_t)SIZE_MAX,
+               "Uploader snapshot exceeds size_t");
+_Static_assert(SEGMENT_UPLOAD_SNAPSHOT_BYTES <= (uint64_t)INT_MAX,
+               "Uploader snapshot exceeds HTTP content-length int");
 #define SEGMENT_STORAGE_RESERVE_BYTES (64 * 1024)
 
 typedef struct {
@@ -126,6 +144,11 @@ typedef struct {
     int32_t socket_write_errno;
 } uploader_attempt_timing_t;
 
+typedef struct {
+    uint8_t *scratch;
+    uint8_t *snapshot;
+} uploader_task_context_t;
+
 /* When both are needed, take storage_mutex before segment_mutex. */
 static SemaphoreHandle_t segment_mutex;
 /* Protects namespace operations and path reservations, never network I/O. */
@@ -144,6 +167,7 @@ static portMUX_TYPE runtime_init_spinlock = portMUX_INITIALIZER_UNLOCKED;
 static bool runtime_objects_initializing;
 static bool runtime_objects_ready;
 static bool upload_task_starting;
+static uploader_task_context_t uploader_task_context;
 static active_segment_t active_segment;
 static char active_storage_path[SEGMENT_PATH_LEN];
 static char upload_storage_path[SEGMENT_PATH_LEN];
@@ -721,9 +745,35 @@ static esp_err_t validate_finalized_wav(const upload_segment_t *segment)
         return ESP_ERR_INVALID_ARG;
     }
 
+    uint64_t expected_size = (uint64_t)WAV_HEADER_SIZE + segment->data_bytes;
+    if ((uint64_t)segment->data_bytes > SEGMENT_MAX_NORMAL_PCM_BYTES ||
+        expected_size > SEGMENT_UPLOAD_SNAPSHOT_BYTES)
+    {
+        ESP_LOGE(TAG,
+                 "Preserving unsupported oversized finalized WAV run_id=%s segment_index=%" PRIu32 " data_bytes=%" PRIu32 " maximum_data_bytes=%" PRIu64,
+                 segment->run_id[0] != '\0' ? segment->run_id : "unknown",
+                 segment->segment_index,
+                 segment->data_bytes,
+                 SEGMENT_MAX_NORMAL_PCM_BYTES);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
     struct stat st;
-    if (stat(segment->path, &st) != 0 ||
-        (uint64_t)st.st_size != (uint64_t)WAV_HEADER_SIZE + segment->data_bytes)
+    if (stat(segment->path, &st) != 0 || st.st_size < 0)
+    {
+        return ESP_FAIL;
+    }
+    if ((uint64_t)st.st_size > SEGMENT_UPLOAD_SNAPSHOT_BYTES)
+    {
+        ESP_LOGE(TAG,
+                 "Preserving unsupported oversized finalized WAV path=%s segment_index=%" PRIu32 " file_bytes=%" PRIu64 " maximum_file_bytes=%" PRIu64,
+                 segment->path,
+                 segment->segment_index,
+                 (uint64_t)st.st_size,
+                 SEGMENT_UPLOAD_SNAPSHOT_BYTES);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    if ((uint64_t)st.st_size != expected_size)
     {
         return ESP_FAIL;
     }
@@ -1693,86 +1743,106 @@ static void segment_writer_task(void *pvParameters)
     }
 }
 
-static esp_err_t sha256_file(const char *path,
-                             uint8_t *scratch,
-                             size_t scratch_len,
-                             char hex[65],
-                             size_t *file_size)
+static esp_err_t load_and_hash_wav(const upload_segment_t *segment,
+                                   uint8_t *scratch,
+                                   size_t scratch_len,
+                                   uint8_t *snapshot,
+                                   size_t snapshot_capacity,
+                                   char hex[65],
+                                   size_t *snapshot_len)
 {
-    if (path == NULL || scratch == NULL || scratch_len == 0 || hex == NULL)
+    if (segment == NULL || scratch == NULL || scratch_len == 0 ||
+        snapshot == NULL || hex == NULL || snapshot_len == NULL)
     {
         return ESP_ERR_INVALID_ARG;
     }
+    *snapshot_len = 0;
 
-    FILE *fp = fopen(path, "rb");
+    uint64_t expected_size = (uint64_t)WAV_HEADER_SIZE + segment->data_bytes;
+    if (expected_size > snapshot_capacity || expected_size > (uint64_t)INT_MAX)
+    {
+        ESP_LOGE(TAG,
+                 "Preserving unsupported oversized finalized WAV run_id=%s segment_index=%" PRIu32 " file_bytes=%" PRIu64 " snapshot_capacity=%zu",
+                 segment->run_id[0] != '\0' ? segment->run_id : "unknown",
+                 segment->segment_index,
+                 expected_size,
+                 snapshot_capacity);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    FILE *fp = fopen(segment->path, "rb");
     if (fp == NULL)
     {
         return ESP_FAIL;
     }
 
+    psa_hash_operation_t operation = PSA_HASH_OPERATION_INIT;
     psa_status_t status = psa_crypto_init();
     if (status != PSA_SUCCESS)
     {
-        fclose(fp);
-        return ESP_FAIL;
+        goto fail;
     }
 
-    psa_hash_operation_t operation = PSA_HASH_OPERATION_INIT;
     status = psa_hash_setup(&operation, PSA_ALG_SHA_256);
     if (status != PSA_SUCCESS)
     {
-        fclose(fp);
-        return ESP_FAIL;
+        goto fail;
     }
 
     size_t total = 0;
-    while (1)
+    const size_t expected_len = (size_t)expected_size;
+    while (total < expected_len)
     {
-        size_t read_len = fread(scratch, 1, scratch_len, fp);
-        if (read_len > 0)
+        size_t remaining = expected_len - total;
+        size_t chunk_len = remaining < scratch_len ? remaining : scratch_len;
+        size_t read_len = fread(scratch, 1, chunk_len, fp);
+        if (read_len != chunk_len)
         {
-            status = psa_hash_update(&operation, scratch, read_len);
-            if (status != PSA_SUCCESS)
-            {
-                fclose(fp);
-                psa_hash_abort(&operation);
-                return ESP_FAIL;
-            }
-            total += read_len;
+            goto fail;
         }
-        if (read_len < scratch_len)
+        status = psa_hash_update(&operation, scratch, read_len);
+        if (status != PSA_SUCCESS)
         {
-            if (ferror(fp))
-            {
-                fclose(fp);
-                psa_hash_abort(&operation);
-                return ESP_FAIL;
-            }
-            break;
+            goto fail;
         }
+        memcpy(snapshot + total, scratch, read_len);
+        total += read_len;
     }
+    int trailing_byte = fgetc(fp);
+    if (total != expected_len || trailing_byte != EOF || ferror(fp))
+    {
+        goto fail;
+    }
+    if (fclose(fp) != 0)
+    {
+        fp = NULL;
+        goto fail;
+    }
+    fp = NULL;
 
     uint8_t digest[32];
     size_t digest_len = 0;
     status = psa_hash_finish(&operation, digest, sizeof(digest), &digest_len);
     if (status != PSA_SUCCESS || digest_len != sizeof(digest))
     {
-        fclose(fp);
-        psa_hash_abort(&operation);
-        return ESP_FAIL;
+        goto fail;
     }
-    fclose(fp);
 
     for (size_t i = 0; i < sizeof(digest); ++i)
     {
         snprintf(&hex[i * 2], 3, "%02x", digest[i]);
     }
     hex[64] = '\0';
-    if (file_size)
-    {
-        *file_size = total;
-    }
+    *snapshot_len = total;
     return ESP_OK;
+
+fail:
+    (void)psa_hash_abort(&operation);
+    if (fp != NULL)
+    {
+        (void)fclose(fp);
+    }
+    return ESP_FAIL;
 }
 
 static void set_header_u32(esp_http_client_handle_t client, const char *key, uint32_t value)
@@ -1838,15 +1908,18 @@ static bool ack_matches_upload(const char *body, const upload_segment_t *segment
 
 static esp_err_t upload_segment_file(upload_segment_t *segment,
                                      uploader_attempt_timing_t *timing,
-                                     uint8_t *scratch,
-                                     size_t scratch_len,
+                                     const uploader_task_context_t *context,
                                      bool *upload_attempt_started)
 {
-    if (segment == NULL || timing == NULL || scratch == NULL ||
-        scratch_len < SEGMENT_ACK_MAX_BYTES || upload_attempt_started == NULL)
+    if (segment == NULL || timing == NULL || context == NULL ||
+        context->scratch == NULL || context->snapshot == NULL ||
+        SEGMENT_UPLOAD_IO_BUFFER_BYTES < SEGMENT_ACK_MAX_BYTES ||
+        upload_attempt_started == NULL)
     {
         return ESP_ERR_INVALID_ARG;
     }
+    uint8_t *scratch = context->scratch;
+    uint8_t *snapshot = context->snapshot;
     *upload_attempt_started = false;
     if (!audio_segment_recorder_upload_enabled())
     {
@@ -1862,25 +1935,22 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
     *upload_attempt_started = true;
 
     char sha256_hex[65] = {0};
-    size_t file_size = 0;
+    size_t snapshot_len = 0;
     int64_t timing_start_us = esp_timer_get_time();
-    ret = sha256_file(segment->path,
-                      scratch,
-                      scratch_len,
-                      sha256_hex,
-                      &file_size);
+    ret = load_and_hash_wav(segment,
+                            scratch,
+                            SEGMENT_UPLOAD_IO_BUFFER_BYTES,
+                            snapshot,
+                            (size_t)SEGMENT_UPLOAD_SNAPSHOT_BYTES,
+                            sha256_hex,
+                            &snapshot_len);
     timing->sha256_us = recorder_elapsed_us(timing_start_us);
     sample_uploader_stack_min(timing);
     if (ret != ESP_OK)
     {
         return ret;
     }
-
-    FILE *fp = fopen(segment->path, "rb");
-    if (fp == NULL)
-    {
-        return ESP_FAIL;
-    }
+    const uint8_t *body_snapshot = snapshot;
 
     esp_http_client_config_t config = {
         .url = runtime_config_cloud_audio_segment_url(),
@@ -1892,7 +1962,6 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
     if (client == NULL)
     {
         timing->http_open_header_us = recorder_elapsed_us(timing_start_us);
-        fclose(fp);
         return ESP_ERR_NO_MEM;
     }
 
@@ -1910,25 +1979,22 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
     set_header_u32(client, "X-Device-Storage-Overflow-Count", segment->storage_overflow_count);
     set_header_u32(client, "X-Upload-Retry-Count", segment->upload_retry_count);
 
-    ret = esp_http_client_open(client, (int)file_size);
+    ret = esp_http_client_open(client, (int)snapshot_len);
     timing->http_open_header_us = recorder_elapsed_us(timing_start_us);
     sample_uploader_stack_min(timing);
     if (ret == ESP_OK)
     {
         size_t total_written = 0;
-        while (total_written < file_size)
+        while (total_written < snapshot_len)
         {
-            timing_start_us = esp_timer_get_time();
-            size_t read_len = fread(scratch, 1, scratch_len, fp);
-            timing->wav_fread_total_us += recorder_elapsed_us(timing_start_us);
-            if (read_len == 0)
-            {
-                ret = ESP_FAIL;
-                break;
-            }
+            size_t remaining = snapshot_len - total_written;
+            size_t body_len = remaining < SEGMENT_UPLOAD_IO_BUFFER_BYTES
+                                  ? remaining
+                                  : SEGMENT_UPLOAD_IO_BUFFER_BYTES;
+            memcpy(scratch, body_snapshot + total_written, body_len);
             errno = 0;
             timing_start_us = esp_timer_get_time();
-            int written = esp_http_client_write(client, (const char *)scratch, read_len);
+            int written = esp_http_client_write(client, (const char *)scratch, body_len);
             int write_errno = written < 0 ? errno : 0;
             uint64_t write_elapsed_us = recorder_elapsed_us(timing_start_us);
             timing->socket_write_total_us += write_elapsed_us;
@@ -1943,15 +2009,15 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
             {
                 timing->socket_write_over_1s_count++;
             }
-            if (written < 0 || (size_t)written != read_len)
+            if (written < 0 || (size_t)written != body_len)
             {
                 timing->socket_write_failed_call_ordinal =
                     timing->socket_write_call_count;
                 ret = ESP_FAIL;
                 break;
             }
-            timing->socket_write_completed_bytes += read_len;
-            total_written += read_len;
+            timing->socket_write_completed_bytes += body_len;
+            total_written += body_len;
         }
         sample_uploader_stack_min(timing);
 
@@ -2003,7 +2069,6 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
 
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
-    fclose(fp);
     return ret;
 }
 
@@ -2208,10 +2273,10 @@ static esp_err_t find_next_pending_segment(upload_segment_t *segment)
 
 static void upload_segment_until_acked(upload_segment_t *segment,
                                        uint64_t initial_filesystem_scan_us,
-                                       uint8_t *scratch,
-                                       size_t scratch_len)
+                                       const uploader_task_context_t *context)
 {
-    if (segment == NULL || scratch == NULL || scratch_len == 0)
+    if (segment == NULL || context == NULL ||
+        context->scratch == NULL || context->snapshot == NULL)
     {
         return;
     }
@@ -2252,8 +2317,7 @@ static void upload_segment_until_acked(upload_segment_t *segment,
         bool upload_attempt_started = false;
         esp_err_t ret = upload_segment_file(segment,
                                             &timing,
-                                            scratch,
-                                            scratch_len,
+                                            context,
                                             &upload_attempt_started);
         if (ret == ESP_OK)
         {
@@ -2354,7 +2418,8 @@ static void upload_segment_until_acked(upload_segment_t *segment,
 
 static void upload_task(void *pvParameters)
 {
-    uint8_t *scratch = (uint8_t *)pvParameters;
+    const uploader_task_context_t *context =
+        (const uploader_task_context_t *)pvParameters;
 
     upload_segment_t queue_hint;
     while (1)
@@ -2373,8 +2438,7 @@ static void upload_task(void *pvParameters)
 
         upload_segment_until_acked(&segment,
                                    scan_us,
-                                   scratch,
-                                   SEGMENT_UPLOAD_IO_BUFFER_BYTES);
+                                   context);
     }
 }
 
@@ -2404,24 +2468,52 @@ static esp_err_t ensure_upload_task(void)
 
         uint8_t *scratch = heap_caps_malloc(SEGMENT_UPLOAD_IO_BUFFER_BYTES,
                                             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        uint8_t *snapshot = heap_caps_malloc((size_t)SEGMENT_UPLOAD_SNAPSHOT_BYTES,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         TaskHandle_t new_task_handle = NULL;
         esp_err_t ret = ESP_OK;
-        if (scratch == NULL)
+        if (scratch == NULL || snapshot == NULL)
         {
-            ESP_LOGE(TAG,
-                     "Failed to allocate %u-byte internal uploader I/O buffer",
-                     (unsigned)SEGMENT_UPLOAD_IO_BUFFER_BYTES);
+            if (scratch == NULL)
+            {
+                ESP_LOGE(TAG,
+                         "Failed to allocate %u-byte internal uploader I/O buffer",
+                         (unsigned)SEGMENT_UPLOAD_IO_BUFFER_BYTES);
+            }
+            if (snapshot == NULL)
+            {
+                ESP_LOGE(TAG,
+                         "Failed to allocate %" PRIu64 "-byte PSRAM uploader snapshot",
+                         SEGMENT_UPLOAD_SNAPSHOT_BYTES);
+            }
             ret = ESP_ERR_NO_MEM;
         }
-        else if (xTaskCreate(upload_task,
-                             "seg_upload",
-                             SEGMENT_UPLOAD_TASK_STACK_SIZE,
-                             scratch,
-                             SEGMENT_UPLOAD_TASK_PRIORITY,
-                             &new_task_handle) != pdPASS)
+        else
         {
-            heap_caps_free(scratch);
-            ret = ESP_ERR_NO_MEM;
+            uploader_task_context.scratch = scratch;
+            uploader_task_context.snapshot = snapshot;
+            if (xTaskCreate(upload_task,
+                            "seg_upload",
+                            SEGMENT_UPLOAD_TASK_STACK_SIZE,
+                            &uploader_task_context,
+                            SEGMENT_UPLOAD_TASK_PRIORITY,
+                            &new_task_handle) != pdPASS)
+            {
+                ret = ESP_ERR_NO_MEM;
+            }
+        }
+
+        if (ret != ESP_OK)
+        {
+            if (scratch != NULL)
+            {
+                heap_caps_free(scratch);
+            }
+            if (snapshot != NULL)
+            {
+                heap_caps_free(snapshot);
+            }
+            memset(&uploader_task_context, 0, sizeof(uploader_task_context));
         }
 
         taskENTER_CRITICAL(&runtime_init_spinlock);
