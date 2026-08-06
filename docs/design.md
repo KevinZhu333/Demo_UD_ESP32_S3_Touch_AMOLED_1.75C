@@ -1509,7 +1509,7 @@ in the verification evidence; it is not exempt as tooling-only work.
 | LVGL timers, touch, and render dispatch | `lvgl` | 6 | ESP LVGL adapter worker. |
 | FATFS append, rotation, and in-session finalization | `audio_writer` | 5 | Sole PSRAM-ring consumer and active-WAV writer. |
 | Start/Stop commands and recorder initialization/finalization | `app_cmd` | 4 | Keeps namespace scans, storage setup, writer drain, and finalization out of LVGL callbacks. |
-| Software rasterization | `swdraw` (two configured creation attempts) | 3 requested | LVGL software-draw workers requested by the configured two draw units; successful live workers remain unverified. |
+| Software rasterization | `swdraw` (two configured workers) | 3/3 at exact `0b080e55` | The exact-`0b080e55` physical census established two live, identity-distinct LVGL software-draw workers at current/base priority 3/3. |
 | Sequential upload | `seg_upload` | 3 | Hashes and sends closed WAVs only. |
 | Application network orchestration | `defer_net`, `wifi_retry` | 3 | Starts Wi-Fi/recovery and schedules reconnect attempts. |
 
@@ -1521,10 +1521,10 @@ workers named `swdraw`. `CONFIG_LV_DRAW_THREAD_PRIO=3` is passed through the
 FreeRTOS backend as `tskIDLE_PRIORITY + 3`, requesting priority 3. That backend
 uses `xTaskCreate`, rather than a pinned-task API, so the worker requests are
 unpinned. This static source establishes the configured topology and two
-creation attempts; it does not prove that both creations succeeded or that two
-workers were live during the physical run. Successful live-worker existence
-and the effective runtime topology remain subject to the B5 runtime census and
-physical regression. A recorder mutex protects
+creation attempts; static source alone cannot prove task-creation success or
+live-worker existence. The exact-`0b080e55` physical census established both
+live `swdraw` workers and the effective runtime topology for that checkpoint
+only. A recorder mutex protects
 the short admission state, ring indexes/count, latched writer result, and
 statistics. The writer uses that mutex only for short state/statistics work,
 including selecting or releasing a ring slot; the selected tail remains
@@ -1742,9 +1742,10 @@ live-task/`swdraw` proof.
 
 ### Exact-`0b080e55` loaded B5/E8/J5 regression
 
-The authoritative sanitized package is
+The authoritative evidence root is
 `device-audio-segments/evidence/b5-e8-j5-quick-regression-20260806T084240Z`.
-Its 13-entry `SHA256SUMS.sanitized` manifest verifies fully and has SHA-256
+Its 13-entry `SHA256SUMS.sanitized` manifest defines the sanitized public
+subset, verifies fully, and has SHA-256
 `b0b19a580a1de530b0ecb0c7326e831122bc35cc5c1a07f63117c5605173a996`.
 The checkpoint is exact commit
 `0b080e55bf039d49db7b5c9baf3944a6e19e6f18`, app version `0b080e5`, and run
@@ -1781,7 +1782,7 @@ allocation-failure behavior, retry reload, or other induced failure/recovery
 paths.
 
 K4's operator result was exactly `No findings` across boundaries 1→2 through
-9→10. The sanitized package excludes receiver audio, so this remains
+9→10. The sanitized manifest subset excludes receiver audio, so this remains
 operator-attributed, private-backed evidence rather than publicly replayable
 audio evidence. For K5, segment 4's matching ACK arrived `49,119 ms` before
 Stop while capture and the visible UI both remained Recording. For K9, one
