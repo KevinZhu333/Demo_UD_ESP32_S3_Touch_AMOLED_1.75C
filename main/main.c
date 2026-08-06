@@ -10,6 +10,7 @@
 #include "esp_system.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "wear_levelling.h"
 #include "bsp/esp-bsp.h"
@@ -37,6 +38,39 @@
 #define APP_DEFERRED_NETWORK_START_PRIORITY 3
 #define AUDIO_CAPTURE_TASK_PRIORITY 7
 #define APP_HEAP_DIAGNOSTICS_ENABLED 1
+#define APP_TASK_CENSUS_CAPACITY 24U
+
+typedef enum {
+    APP_TASK_CENSUS_AUDIO_CAPTURE,
+    APP_TASK_CENSUS_LVGL,
+    APP_TASK_CENSUS_AUDIO_WRITER,
+    APP_TASK_CENSUS_APP_CMD,
+    APP_TASK_CENSUS_SWDRAW,
+    APP_TASK_CENSUS_SEG_UPLOAD,
+    APP_TASK_CENSUS_DEFER_NET,
+    APP_TASK_CENSUS_WIFI_RETRY,
+    APP_TASK_CENSUS_EXPECTATION_COUNT,
+} app_task_census_index_t;
+
+typedef struct {
+    const char *name;
+    UBaseType_t minimum_count;
+    UBaseType_t maximum_count;
+    UBaseType_t expected_priority;
+} app_task_census_expectation_t;
+
+static const app_task_census_expectation_t app_task_census_expectations[APP_TASK_CENSUS_EXPECTATION_COUNT] = {
+    [APP_TASK_CENSUS_AUDIO_CAPTURE] = {"audio_capture", 1, 1, 7},
+    [APP_TASK_CENSUS_LVGL] = {"lvgl", 1, 1, 6},
+    [APP_TASK_CENSUS_AUDIO_WRITER] = {"audio_writer", 1, 1, 5},
+    [APP_TASK_CENSUS_APP_CMD] = {"app_cmd", 1, 1, 4},
+    [APP_TASK_CENSUS_SWDRAW] = {"swdraw", 2, 2, 3},
+    [APP_TASK_CENSUS_SEG_UPLOAD] = {"seg_upload", 1, 1, 3},
+    [APP_TASK_CENSUS_DEFER_NET] = {"defer_net", 1, 1, 3},
+    [APP_TASK_CENSUS_WIFI_RETRY] = {"wifi_retry", 0, 1, 3},
+};
+
+static TaskStatus_t app_task_census_status[APP_TASK_CENSUS_CAPACITY];
 
 typedef enum {
     APP_UI_STATE_STARTING,
@@ -119,6 +153,165 @@ static void app_heap_diag_log(const char *milestone)
 #else
     (void)milestone;
 #endif
+}
+
+static const char *app_task_census_state_name(eTaskState state)
+{
+    switch (state)
+    {
+    case eRunning:
+        return "running";
+    case eReady:
+        return "ready";
+    case eBlocked:
+        return "blocked";
+    case eSuspended:
+        return "suspended";
+    case eDeleted:
+        return "deleted";
+    case eInvalid:
+    default:
+        return "invalid";
+    }
+}
+
+static int app_task_census_expectation_index(const char *task_name)
+{
+    for (int index = 0; index < APP_TASK_CENSUS_EXPECTATION_COUNT; index++)
+    {
+        if (strcmp(task_name, app_task_census_expectations[index].name) == 0)
+        {
+            return index;
+        }
+    }
+
+    return -1;
+}
+
+static void app_log_task_census(void)
+{
+    UBaseType_t observed_counts[APP_TASK_CENSUS_EXPECTATION_COUNT] = {0};
+    bool priorities_match[APP_TASK_CENSUS_EXPECTATION_COUNT];
+    TaskHandle_t first_swdraw_handle = NULL;
+    UBaseType_t first_swdraw_task_number = 0;
+    UBaseType_t capture_current_priority = 0;
+    UBaseType_t capture_base_priority = 0;
+    UBaseType_t maximum_other_current_priority = 0;
+    UBaseType_t maximum_other_base_priority = 0;
+    bool other_task_seen = false;
+    bool swdraw_identities_distinct = true;
+
+    for (int index = 0; index < APP_TASK_CENSUS_EXPECTATION_COUNT; index++)
+    {
+        priorities_match[index] = true;
+    }
+
+    int64_t census_start_us = esp_timer_get_time();
+    UBaseType_t task_count = uxTaskGetSystemState(app_task_census_status,
+                                                  APP_TASK_CENSUS_CAPACITY,
+                                                  NULL);
+    int64_t census_duration_us = esp_timer_get_time() - census_start_us;
+    bool snapshot_complete = task_count > 0;
+
+    ESP_LOGI(TAG,
+             "task_census_snapshot returned_count=%" PRIu32 " capacity=%u duration_us=%" PRIi64 " complete=%s",
+             (uint32_t)task_count,
+             APP_TASK_CENSUS_CAPACITY,
+             census_duration_us,
+             snapshot_complete ? "true" : "false");
+
+    for (UBaseType_t task_index = 0; task_index < task_count; task_index++)
+    {
+        const TaskStatus_t *status = &app_task_census_status[task_index];
+        int expectation_index = app_task_census_expectation_index(status->pcTaskName);
+        if (expectation_index < 0)
+        {
+            continue;
+        }
+
+        const app_task_census_expectation_t *expectation =
+            &app_task_census_expectations[expectation_index];
+        observed_counts[expectation_index]++;
+        if (status->uxCurrentPriority != expectation->expected_priority ||
+            status->uxBasePriority != expectation->expected_priority)
+        {
+            priorities_match[expectation_index] = false;
+        }
+
+        if (expectation_index == APP_TASK_CENSUS_AUDIO_CAPTURE)
+        {
+            capture_current_priority = status->uxCurrentPriority;
+            capture_base_priority = status->uxBasePriority;
+        }
+        else
+        {
+            other_task_seen = true;
+            if (status->uxCurrentPriority > maximum_other_current_priority)
+            {
+                maximum_other_current_priority = status->uxCurrentPriority;
+            }
+            if (status->uxBasePriority > maximum_other_base_priority)
+            {
+                maximum_other_base_priority = status->uxBasePriority;
+            }
+        }
+
+        if (expectation_index == APP_TASK_CENSUS_SWDRAW)
+        {
+            if (observed_counts[expectation_index] == 1)
+            {
+                first_swdraw_handle = status->xHandle;
+                first_swdraw_task_number = status->xTaskNumber;
+            }
+            else if (status->xHandle == first_swdraw_handle ||
+                     status->xTaskNumber == first_swdraw_task_number)
+            {
+                swdraw_identities_distinct = false;
+            }
+        }
+
+        ESP_LOGI(TAG,
+                 "task_census_entry name=%s handle=%p task_number=%" PRIu32 " state=%s current_priority=%" PRIu32 " base_priority=%" PRIu32,
+                 status->pcTaskName,
+                 (void *)status->xHandle,
+                 (uint32_t)status->xTaskNumber,
+                 app_task_census_state_name(status->eCurrentState),
+                 (uint32_t)status->uxCurrentPriority,
+                 (uint32_t)status->uxBasePriority);
+    }
+
+    bool verdict_pass = snapshot_complete;
+    for (int index = 0; index < APP_TASK_CENSUS_EXPECTATION_COUNT; index++)
+    {
+        const app_task_census_expectation_t *expectation = &app_task_census_expectations[index];
+        bool count_matches = observed_counts[index] >= expectation->minimum_count &&
+                             observed_counts[index] <= expectation->maximum_count;
+        bool identity_matches = index != APP_TASK_CENSUS_SWDRAW || swdraw_identities_distinct;
+        bool check_pass = count_matches && priorities_match[index] && identity_matches;
+        verdict_pass = verdict_pass && check_pass;
+
+        ESP_LOGI(TAG,
+                 "task_census_check name=%s observed_count=%" PRIu32 " expected_min=%" PRIu32 " expected_max=%" PRIu32 " expected_priority=%" PRIu32 " result=%s",
+                 expectation->name,
+                 (uint32_t)observed_counts[index],
+                 (uint32_t)expectation->minimum_count,
+                 (uint32_t)expectation->maximum_count,
+                 (uint32_t)expectation->expected_priority,
+                 check_pass ? "PASS" : "FAIL");
+    }
+
+    bool capture_above_all = observed_counts[APP_TASK_CENSUS_AUDIO_CAPTURE] == 1 &&
+                             other_task_seen &&
+                             capture_current_priority > maximum_other_current_priority &&
+                             capture_base_priority > maximum_other_base_priority;
+    verdict_pass = verdict_pass && capture_above_all;
+
+    ESP_LOGI(TAG,
+             "task_census_verdict result=%s snapshot_complete=%s capture_above_all=%s swdraw_identities_distinct=%s wifi_retry_creation_site=wifi_manager.c:schedule_reconnect",
+             verdict_pass ? "PASS" : "FAIL",
+             snapshot_complete ? "true" : "false",
+             capture_above_all ? "true" : "false",
+             swdraw_identities_distinct ? "true" : "false");
 }
 
 static void app_state_lock(void)
@@ -1082,6 +1275,8 @@ static void deferred_network_start_task(void *pvParameters)
             ESP_LOGW(TAG, "Pending segment upload startup failed: %s", esp_err_to_name(pending_upload_ret));
         }
     }
+
+    app_log_task_census();
 
     deferred_network_start_task_handle = NULL;
     vTaskDelete(NULL);

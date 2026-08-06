@@ -755,8 +755,9 @@ allocations succeeded after the capture-critical 4 MiB ring existed. The
 successful retry-zero transfer path passed physically; retry reload,
 negative-return `errno` capture, failure ordinal behavior, allocation failure,
 oversized-file blocking, and induced failure paths were not exercised. B5
-remains Not Established because complete live-task topology, including live
-`swdraw` evidence, was unavailable.
+remains Not Established because that run did not capture complete live-task
+topology, including live `swdraw` evidence, and the later firmware census is
+still physically unrun.
 
 Measured after uploader startup, internal free/largest heap was
 `113,499 / 63,488` bytes and PSRAM free/largest was
@@ -1241,9 +1242,10 @@ exercised.
 For the current checkpoint, E3, E5, E7, and E8 pass; J5 passes for this bounded,
 measurement-authorized correction; J4 passes with qualification; G4 passes;
 G7 passes run-scoped; G8/K9 pass; G9 passes run-scoped; and K1-K7 plus K9 pass.
-B5 remains Not Established because the complete live-task topology, including
-live `swdraw` evidence, was unavailable. K8 remains Not Established and
-explicitly deferred. E9 and the G5 retry/error path remain Not Established;
+B5 remains Not Established because the physical run lacked complete live-task
+topology, including live `swdraw` evidence, and the later firmware census is
+Implemented / Unverified. K8 remains Not Established and explicitly deferred.
+E9 and the G5 retry/error path remain Not Established;
 the G5 count presentation has support, but the complete requirement does not.
 G6 remains Not Established, and G3 remains incomplete because controlled
 Offline presentation was not exercised.
@@ -1507,8 +1509,8 @@ uses `xTaskCreate`, rather than a pinned-task API, so the worker requests are
 unpinned. This static source establishes the configured topology and two
 creation attempts; it does not prove that both creations succeeded or that two
 workers were live during the physical run. Successful live-worker existence
-and the effective runtime topology remain subject to the B5 live-task
-inspection. A recorder mutex protects
+and the effective runtime topology remain subject to the B5 runtime census and
+physical regression. A recorder mutex protects
 the short admission state, ring indexes/count, latched writer result, and
 statistics. The writer uses that mutex only for short state/statistics work,
 including selecting or releasing a ring slot; the selected tail remains
@@ -1576,14 +1578,64 @@ retry zero, and no allocation or capture failure was observed. This passes J5
 for the bounded correction without creating a new heap threshold; it does not
 verify the unexercised allocation-failure path.
 
+### One-shot B5 firmware task census
+
+**Implemented / Unverified.** Tracked defaults enable only
+`CONFIG_FREERTOS_USE_TRACE_FACILITY=y` for this measurement. FreeRTOS runtime
+statistics and stats-formatting functions remain disabled; the firmware does
+not call `vTaskList()` or any formatted runtime-statistics API. The existing
+priority-3 `defer_net` task makes exactly one raw
+`uxTaskGetSystemState()` call after pending-uploader startup and before it
+deletes itself. It times only that call and emits all census logs after the
+call returns. No census work occurs in capture, UI, uploader, or a periodic
+path.
+
+The call uses one fixed static 24-entry `TaskStatus_t` buffer and no heap,
+task, queue, timer, retry, priority, affinity, or lifecycle control. In the
+ESP-IDF 6.0.2 build, `TaskStatus_t` is 36 bytes, so the buffer is 864 bytes of
+`.bss`; the fixed expectation table is 128 bytes of `.flash.rodata`. Enabling
+the trace facility adds `uxTCBNumber` and `uxTaskNumber`, two 32-bit words or
+8 bytes, to each FreeRTOS TCB. It does not add a runtime-statistics counter
+because runtime statistics remain disabled. Relative to the clean
+trace-disabled baseline,
+reported DIRAM use rises by 1,264 bytes (`.bss` +1,232, `.data` +32), and the
+application binary rises from `0x16c280` / 1,491,584 bytes to `0x16d190` /
+1,495,440 bytes, a 3,856-byte increase. These are build measurements, not a
+physical memory-safety or J5 regression result.
+
+The snapshot logs its returned task count, capacity, and call duration, then
+logs only relevant application tasks with name, handle, task number, state,
+current priority, and base priority. Core is intentionally omitted because it
+is not needed for the B5 priority verdict; stats formatting is not enabled to
+obtain `TaskStatus_t.xCoreID`. The verdict requires exactly one each of
+`audio_capture` at 7, `lvgl` at 6, `audio_writer` at 5, `app_cmd` at 4,
+`seg_upload` at 3, and `defer_net` at 3; exactly two identity-distinct `swdraw`
+tasks at 3; and zero or one `wifi_retry` at 3. The retained `wifi_retry`
+creation site is `schedule_reconnect()` in `main/wifi_manager.c`, which already
+guards its single task handle. Current and base priority must both match, and
+capture must be strictly above every listed non-capture task. A zero return
+(including FreeRTOS's insufficient-capacity result), any missing/extra relevant
+task, duplicate `swdraw` identity, or priority mismatch produces only a logged
+`FAIL`; it does not alter UI, Start availability, recording, network, uploader,
+or task lifecycle behavior.
+
+Two external-debugger attempts preceded this firmware checkpoint. External
+debugger attempt 1 failed without a usable complete live-task snapshot;
+external debugger attempt 2 also failed without a usable complete snapshot.
+Neither attempt captured the complete names, identities, states, and
+current/base priorities needed for the B5 topology decision. They therefore
+cannot establish that a task, especially either configured `swdraw` worker,
+was present or absent, and they are not B5 pass or fail evidence. The firmware
+census is an implemented replacement measurement path, but it has not been
+run on the physical board.
+
 B5 remains **Not Established** at the complete-requirement level. The
-source-backed table establishes the configured/requested ordering: priority-7
-capture is above the adapter's priority-6 `lvgl` task, the two priority-3
-`swdraw` creation attempts, and every other listed application-controlled
-task. Static source does not establish that both `swdraw` creations succeeded
-or that two workers were live; the required B5 live-task inspection remains
-the authority for successful live-worker existence and effective runtime
-topology. Historical run `esp32s3-dev-130129668`
+source-backed table establishes the configured/requested ordering, and the
+one-shot census is Implemented / Unverified. Until its complete PASS snapshot
+is captured on the board and the loaded physical checks pass, neither source
+nor the two failed external-debugger attempts establish both live `swdraw`
+workers or the effective runtime topology. Historical run
+`esp32s3-dev-130129668`
 physically exercised the 16,384-byte uploader buffer with concurrent capture,
 FATFS rotation, upload, display activity, and cleanup. It reported no I2S,
 recorder, writer, publication, or allocation failure and zero terminal gap and
@@ -1603,8 +1655,9 @@ does not establish a B5 or E8 fix for that failed run. Current primary
 FATFS rotation, snapshot allocation, upload, and cleanup; ring high-water was
 `22/1,024`, terminal gaps/overflows were zero, and no I2S, recorder, writer,
 capture-resource, or allocation failure was observed. That is strong loaded
-run-scoped support, but the missing complete live-task/`swdraw` proof still
-controls B5. Heap diagnostics remain context, not an additional arbitrary
+run-scoped support, but the new census remains physically unrun and therefore
+does not yet supply the complete live-task/`swdraw` proof. B5 remains Not
+Established. Heap diagnostics remain context, not an additional arbitrary
 threshold.
 
 ## 10. Configuration and secret boundaries
@@ -1632,6 +1685,12 @@ credentials in tracked configuration. The mount uses two FAT copies and allows
 eight open files, covering the active writer, uploader, directory scan, and
 metadata operations that may overlap. FATFS hot-I/O buffers use internal RAM
 to prioritize storage throughput for E8.
+
+For the bounded B5 census, tracked defaults additionally enable only the
+FreeRTOS trace facility. Runtime statistics, stats-formatting functions,
+`vTaskList()`, and core-ID table formatting remain disabled. The ignored local
+`sdkconfig` carries the same non-secret build option alongside operator-owned
+credentials; it remains untracked.
 
 The uploader owns one fixed 16,384-byte internal-DRAM I/O buffer and one derived
 643,116-byte PSRAM snapshot for its lifetime. Each full 16,384-byte load chunk
@@ -1698,7 +1757,7 @@ reservations at run start. Use these reproducible procedures:
 
 | Check | Procedure and pass condition |
 | --- | --- |
-| B5 | Inspect the live task list and startup log: capture is priority 7, the PSRAM writer is priority 5, capture remains strictly above every application-controlled display, command, network-orchestration, and upload task, and I2S plus the exact 4 MiB PSRAM ring, recorder synchronization, writer, and capture task initialize before uploader/network startup. During concurrent display, rotation, and upload load, observe no I2S read, ring allocation/publication, writer, recorder, or capture-task failure. The terminal same-run metadata/summary must report `local_gap_count == 0` and `storage_overflow_count == 0`; repeat the K4 and K5 checks under that load. |
+| B5 | Capture the one-shot `task_census_snapshot`, relevant `task_census_entry` and `task_census_check` records, and final `task_census_verdict` before `defer_net` deletes itself. Require a nonzero complete snapshot within capacity; exactly one `audio_capture` at current/base 7, one `lvgl` at 6, one `audio_writer` at 5, one `app_cmd` at 4, two identity-distinct `swdraw` tasks at 3, one `seg_upload` at 3, one `defer_net` at 3, and zero or one `wifi_retry` at 3; and capture strictly above every listed non-capture task. Also inspect startup order: I2S plus the exact 4 MiB PSRAM ring, recorder synchronization, writer, and capture task initialize before uploader/network startup. During concurrent display, rotation, and upload load, observe no I2S read, ring allocation/publication, writer, recorder, or capture-task failure. The terminal same-run metadata/summary must report `local_gap_count == 0` and `storage_overflow_count == 0`; repeat K4, K5, and K9 under that load. A census PASS without the loaded physical checks does not establish B5. |
 | E8 | For each nominal full segment in the normal-Wi-Fi run, pair the same-run/index `segment_event=finalized` and `segment_event=acked` records. Subtract their `event_monotonic_ms` values; every finalize-to-matching-ACK interval is less than 10 seconds. Preserve the matching writer-segment and uploader-attempt aggregate records to identify which existing stages consumed the interval; those records diagnose but do not replace the pass condition. For each uploader attempt, retain the bounded socket-write call count, exact-success completed bytes, single-call maximum, reporting-only over-1-second count, failure ordinal, last signed return, and negative-return `errno`; compare their internal consistency without treating them as a timeout or behavior gate, and do not infer call-delay distribution beyond the recorded maxima and defensible lower bounds. With the 16,384-byte internal scratch and derived 643,116-byte PSRAM snapshot, record both allocation successes plus internal/PSRAM free and largest-block diagnostics; require a current full WAV to use one 643,116-byte POST, 40 writes, 643,116 completed bytes, and zero request-body `wav_fread_total_us`. Exercise load/hash, POST, matching ACK, cleanup, and retry reload behavior; require every emitted task-lifetime `uploader_task_min_free_stack_bytes` minimum to remain at least 2,048 bytes and repeat the B5 loaded capture/listening gates without imposing a new arbitrary heap threshold. |
 | G5 / E9 | While Wi-Fi remains connected and capture continues, inject representative retryable failures after the Wi-Fi gate: SHA/WAV access, HTTP-client initialization/open/write/status/read, and mismatched ACK. For each, the WAV and canonical sidecar remain, the pending count stays nonzero, and `Upload error` appears without leaving the current lifecycle state. Record the bound run/index; reconnect, retry start, Stop, refresh, sleep/wake, and an unrelated ACK must not clear it. The same run/index matching ACK must clear it before cleanup, and a pure disconnected Wi-Fi wait must not raise it. The source path is implemented; this fault-injection procedure remains physically unverified. |
 | F7 | Before K8, use the boot `esp_vfs_fat_info()` record to verify usable free space is at least 5,210,464 bytes and inspect that no segment artifacts or reservations pre-exist. Raw partition size is not a pass condition; K8 is the deciding live capacity test. |
@@ -1762,10 +1821,10 @@ retry/failure paths, all A1-J5 requirements, or overall completion.
 | Area | Status | Evidence or gap |
 | --- | --- | --- |
 | Board, display, microphone/I2S, wear-levelled FATFS initialization | **Implemented; current-run physical support** | Exact current primary `esp32s3-dev-273453801` exercised the target board, FATFS, display, microphone/I2S, Wi-Fi, snapshot uploader, and receiver concurrently with no disconnect, panic, reset, capture/writer/allocation failure, gap, or overflow. J4 passes with qualification; wider acceptance remains open. |
-| PSRAM ring and writer startup | **Implemented; current-run physical support** | The fixed 4 MiB ring and priority-5 writer initialized before upload work. Primary ring high-water was `22/1,024`; full cadence mean was `10.049692 s`; no writer/allocation failure occurred. Complete live-task evidence remains unavailable. |
+| PSRAM ring and writer startup | **Implemented; current-run physical support** | The fixed 4 MiB ring and priority-5 writer initialized before upload work. Primary ring high-water was `22/1,024`; full cadence mean was `10.049692 s`; no writer/allocation failure occurred. The later one-shot task census is Implemented / Unverified. |
 | PCM WAV creation, Stop boundary, and nominal 10-second rotation | **Implemented / Unverified** | Current primary produced fourteen 10.048-second full segments plus one 512 ms Stop partial, exact indexes `1..15`, a 4 ms duration difference, and K4 `No findings`. D1-D3/D5-D6/D8 and I5/I6 gain current-run support; exact sample-level F8 admission-boundary proof remains incomplete. |
 | STA Wi-Fi, status, and Start gate | **Implemented / Unverified** | E3 passed through observed Connecting/Start-disabled then Connected/Ready/Start-enabled states. G4 passed; controlled Offline presentation was not exercised, so G3 remains incomplete. |
-| Capture priority / B5 | **Not Established** | Source ordering is configured correctly and current primary passed K4/K5 with ring high-water `22/1,024`, successful scratch/snapshot allocations, and zero capture failures/gaps/overflows. Complete live-task topology, including live `swdraw` proof, was unavailable and still controls B5. |
+| Capture priority / B5 | **Not Established; census Implemented / Unverified** | Source ordering is configured correctly; the fixed one-shot census now checks complete task identities and current/base priorities without changing runtime control. Both external-debugger attempts failed without a usable complete snapshot, and the firmware census is physically unrun. Current primary passed K4/K5 with ring high-water `22/1,024`, successful allocations, and zero capture failures/gaps/overflows, but B5 still requires a census PASS plus the loaded physical regression. |
 | Storage/ring failure / F6 | **Implemented / Unverified** | Source behavior and historical `esp32s3-dev-430086770` storage-exhaustion support remain. F6 was not exercised in the current run, and wider fault coverage remains unverified. |
 | Sequential upload and closed-file isolation | **Implemented; E7 Pass** | One worker delivered and cleaned exact retry-zero FIFO indexes `1..15` and then `1..7`. Lowest-index selection and active-WAV exclusion remain implemented; oversized-file blocking and retry reload still require physical fault testing. |
 | E8 uploader diagnostics and snapshot | **Pass for exact current checkpoint** | Primary full segments passed E8 `14/14` at `2.808 / 4.079786 / 7.495 s` min/mean/max. Full requests were 643,116 bytes in 40 writes with zero request-body FATFS reread. Socket work remained material, and retry/failure paths were not exercised. |
@@ -1817,7 +1876,7 @@ requirements.
 | A4 | Sections 1, 2, 11 | Supported board completed the corrected FATFS capture/upload run; remaining acceptance evidence is incomplete |
 | B1, B3, B4 | Sections 4, 11 | Historical evidence remains preserved; current primary `esp32s3-dev-273453801` kept the stereo PCM path and passed K4 across all 14 boundaries with operator result exactly `No findings` |
 | B2 | Sections 1, 4, 6 | Implemented 16 kHz, PCM16, two-channel path |
-| B5 | Sections 4, 5, 9, 11, 12 | Current primary passed loaded K4/K5 with ring high-water `22/1,024`, successful ring/scratch/snapshot allocations, and zero capture failures/gaps/overflows. Complete live-task topology, including live `swdraw`, was unavailable, so B5 remains Not Established |
+| B5 | Sections 4, 5, 9, 11, 12 | Current primary passed loaded K4/K5 with ring high-water `22/1,024`, successful ring/scratch/snapshot allocations, and zero capture failures/gaps/overflows. The one-shot firmware topology census is Implemented / Unverified after two failed external-debugger attempts; it remains physically unrun, so B5 remains Not Established |
 | B6, B7 | Sections 4, 9, 11 | Current primary delivered exact ordered indexes `1..15` with no loss/reorder/checksum failure and K4 `No findings`; exact sample-level F8 proof remains open |
 | B8 | Sections 1, 13 | Implemented by absence of DSP |
 | C1, C5 | Sections 1, 4, 13 | Implemented uncompressed first proof |
