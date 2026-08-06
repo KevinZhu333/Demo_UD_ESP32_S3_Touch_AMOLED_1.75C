@@ -1581,53 +1581,115 @@ verify the unexercised allocation-failure path.
 ### One-shot B5 firmware task census
 
 **Implemented / Unverified.** Tracked defaults enable only
-`CONFIG_FREERTOS_USE_TRACE_FACILITY=y` for this measurement. FreeRTOS runtime
-statistics and stats-formatting functions remain disabled; the firmware does
-not call `vTaskList()` or any formatted runtime-statistics API. The existing
-priority-3 `defer_net` task makes exactly one raw
-`uxTaskGetSystemState()` call after pending-uploader startup and before it
-deletes itself. It times only that call and emits all census logs after the
-call returns. No census work occurs in capture, UI, uploader, or a periodic
-path.
+`CONFIG_FREERTOS_USE_TRACE_FACILITY=y` for this measurement and explicitly
+disable FreeRTOS software timers. Runtime statistics and stats-formatting
+functions remain disabled; the firmware does not call `vTaskList()` or any
+formatted runtime-statistics API. The existing priority-3 `defer_net` task
+makes exactly one raw `uxTaskGetSystemState()` call after pending-uploader
+startup and before it deletes itself. No census work occurs in capture, UI,
+uploader, or a periodic path.
 
-The call uses one fixed static 24-entry `TaskStatus_t` buffer and no heap,
-task, queue, timer, retry, priority, affinity, or lifecycle control. In the
-ESP-IDF 6.0.2 build, `TaskStatus_t` is 36 bytes, so the buffer is 864 bytes of
-`.bss`; the fixed expectation table is 128 bytes of `.flash.rodata`. Enabling
-the trace facility adds `uxTCBNumber` and `uxTaskNumber`, two 32-bit words or
-8 bytes, to each FreeRTOS TCB. It does not add a runtime-statistics counter
-because runtime statistics remain disabled. Relative to the clean
-trace-disabled baseline,
-reported DIRAM use rises by 1,264 bytes (`.bss` +1,232, `.data` +32), and the
-application binary rises from `0x16c280` / 1,491,584 bytes to `0x16d190` /
-1,495,440 bytes, a 3,856-byte increase. These are build measurements, not a
-physical memory-safety or J5 regression result.
+This diagnostic is intentionally coupled to the private ESP-IDF 6.0.2 legacy
+non-SMP, two-core Xtensa implementation. Compile-time version, architecture,
+SMP, core-count, `TaskStatus_t`-buffer-size, expectation-table-size, and scalar
+record-size guards prevent silent reuse under a different implementation. The
+diagnostic reads its start timestamp, calls private `prvTakeKernelLock()`, and
+makes the single `uxTaskGetSystemState()` call. While the outer kernel lock is
+still held, it examines at most the fixed 24 returned entries, maps relevant
+TCB-backed names to stable expectation indexes, copies only handle identity,
+task number, state, current/base priority, and the live-state result into a
+bounded scalar array, and clears every original `pcTaskName`. It then releases
+the outer lock and reads the end timestamp. The reported duration therefore
+covers the complete outer-lock acquisition, snapshot, name canonicalization,
+scalar copy, and release window, not only the raw API call.
 
-The snapshot logs its returned task count, capacity, and call duration, then
-logs only relevant application tasks with name, handle, task number, state,
-current priority, and base priority. Core is intentionally omitted because it
-is not needed for the B5 priority verdict; stats formatting is not enabled to
-obtain `TaskStatus_t.xCoreID`. The verdict requires exactly one each of
-`audio_capture` at 7, `lvgl` at 6, `audio_writer` at 5, `app_cmd` at 4,
-`seg_upload` at 3, and `defer_net` at 3; exactly two identity-distinct `swdraw`
-tasks at 3; and zero or one `wifi_retry` at 3. The retained `wifi_retry`
-creation site is `schedule_reconnect()` in `main/wifi_manager.c`, which already
-guards its single task handle. Current and base priority must both match, and
-capture must be strictly above every listed non-capture task. A zero return
-(including FreeRTOS's insufficient-capacity result), any missing/extra relevant
-task, duplicate `swdraw` identity, or priority mismatch produces only a logged
+The nested lock is valid only for this pinned implementation: the legacy
+dual-core Xtensa critical section is recursive, so the internal kernel-lock
+acquisitions in `uxTaskGetSystemState()` and `vTaskGetInfo()` can nest while
+the outer hold prevents TCB deletion. The bounded locked window contains no
+logging, heap allocation, blocking call, timer read, network, filesystem, UI,
+or other I/O. After release, all classification, comparison, and logging uses
+only the copied scalar records and stable expectation strings; the original
+TCB-backed names are never dereferenced.
+
+Only `eRunning`, `eReady`, `eBlocked`, and `eSuspended` are live for this
+measurement. A relevant `eDeleted` or `eInvalid` record may be logged after
+release as excluded, but it cannot increment a count, satisfy a priority,
+contribute to capture-above-all, establish either `swdraw` identity, or
+contribute to PASS. Its absence from the live count therefore produces the
+ordinary measurement-only FAIL result.
+
+The fixed storage is one 24-entry `TaskStatus_t` buffer at 36 bytes per entry,
+or 864 bytes of `.bss`; one 24-entry scalar canonicalization array at 24 bytes
+per entry, or 576 bytes of `.bss`; and the 128-byte expectation table in
+`.flash.rodata`. Trace support adds `uxTCBNumber` and `uxTaskNumber`, two
+32-bit words or 8 bytes, to every created TCB. That is per-TCB overhead, not a
+fixed `.bss` allocation; no runtime-statistics counter is present.
+
+The corrected fresh ESP-IDF 6.0.2 map reports 146,429 bytes of DIRAM, including
+25,584 bytes of `.bss`, 22,646 bytes of `.data`, 97,171 bytes of `.text`, and
+1,028 vector bytes. The application BIN is `0x16cd00` / 1,494,272 bytes, and
+the size tool reports a 1,494,161-byte total image before BIN padding. The
+identity-verifiable clean-parent `6619215` BIN is `0x16c280` / 1,491,584 bytes,
+so the corrected BIN is 2,688 bytes larger. That is the only parent size
+comparison claimed: the sanitized parent artifacts identity-verify the BIN,
+but no matching parent map/section artifact is used here. The net difference
+must not be attributed solely to the census because the corrected build also
+changes the timer-service configuration and compiler/linker reachability.
+These are build measurements, not physical memory-safety or J5-regression
+evidence.
+
+Rejected commit `5d5a1ef` was built as an exact clean app image but was never
+flashed. Its map pulled the strong FreeRTOS `timers.c` implementation through
+`event_groups.c`, and its ELF contained `prvTimerTask`, `xTimerQueue`, and a
+strong `xTimerCreateTimerTask`; this accidental observer task invalidated it as
+a bounded B5 census checkpoint. The corrected configuration disables software
+timers canonically. The corrected map contains no `timers.c` service
+implementation, and `Tmr Svc`, `xTimerQueue`, `prvTimerTask`, and
+`xTimerCreateTimerTask` are absent from the ELF/map.
+
+The post-release snapshot logs its returned count, 24-entry capacity, complete
+window duration, and only relevant application records with stable name,
+handle value, task number, copied state, current priority, and base priority.
+Core is intentionally omitted because it is not needed for the B5 priority
+verdict; stats formatting is not enabled to obtain `TaskStatus_t.xCoreID`.
+The verdict requires exactly one each of `audio_capture` at 7, `lvgl` at 6,
+`audio_writer` at 5, `app_cmd` at 4, `seg_upload` at 3, and `defer_net` at 3;
+exactly two live identity-distinct `swdraw` tasks at 3; and zero or one live
+`wifi_retry` at 3. The retained `wifi_retry` creation site is
+`schedule_reconnect()` in `main/wifi_manager.c`, which already guards its
+single task handle. Current and base priority must both match, and capture must
+be strictly above every listed non-capture task. A zero return (including
+FreeRTOS's insufficient-capacity result), any missing/extra live relevant task,
+duplicate live `swdraw` identity, or priority mismatch produces only a logged
 `FAIL`; it does not alter UI, Start availability, recording, network, uploader,
 or task lifecycle behavior.
 
-Two external-debugger attempts preceded this firmware checkpoint. External
-debugger attempt 1 failed without a usable complete live-task snapshot;
-external debugger attempt 2 also failed without a usable complete snapshot.
-Neither attempt captured the complete names, identities, states, and
-current/base priorities needed for the B5 topology decision. They therefore
-cannot establish that a task, especially either configured `swdraw` worker,
-was present or absent, and they are not B5 pass or fail evidence. The firmware
-census is an implemented replacement measurement path, but it has not been
-run on the physical board.
+The first stopped debugger procedure is preserved under ignored sanitized
+root `device-audio-segments/evidence/b5-task-topology-20260806T043619Z`.
+OpenOCD detected memory protection and automatically soft-reset the target.
+Cache-error and StoreProhibited records followed in a debugger-correlated
+sequence, but their exact cause is not established. The attempt did not
+capture the complete exact TCB priority mapping or a loaded recording run.
+
+The second stopped debugger procedure is preserved under ignored sanitized
+root
+`device-audio-segments/evidence/b5-task-topology-retry-20260806T061241Z`.
+Opening serial capture was followed by `USB_UART_CHIP_RESET`; OpenOCD and GDB
+invocation counts were both zero, so this was not a second external-debugger
+attachment. During the resulting device boot, `phy_init` logged that it was
+saving new calibration data because of a checksum failure or outdated
+calibration data. That is device-initiated PHY/NVS activity, distinct from a
+host flash or storage-partition write; the log alone does not prove that
+persistence succeeded. Neither procedure establishes that a relevant task,
+especially either configured `swdraw` worker, was present or absent. The
+firmware census is the implemented replacement measurement path, but it has
+not been run on the physical board.
+
+Future sanitized census evidence must alias or hash raw task-handle addresses
+while preserving proof that the two `swdraw` identities are distinct. Raw
+serial and LAN/credential metadata remain private and are not part of the
+shareable bundle.
 
 B5 remains **Not Established** at the complete-requirement level. The
 source-backed table establishes the configured/requested ordering, and the
@@ -1686,11 +1748,13 @@ eight open files, covering the active writer, uploader, directory scan, and
 metadata operations that may overlap. FATFS hot-I/O buffers use internal RAM
 to prioritize storage throughput for E8.
 
-For the bounded B5 census, tracked defaults additionally enable only the
-FreeRTOS trace facility. Runtime statistics, stats-formatting functions,
-`vTaskList()`, and core-ID table formatting remain disabled. The ignored local
-`sdkconfig` carries the same non-secret build option alongside operator-owned
-credentials; it remains untracked.
+For the bounded B5 census, tracked defaults enable the FreeRTOS trace facility
+and canonically disable `CONFIG_FREERTOS_USE_TIMERS`. Runtime statistics,
+stats-formatting functions, `vTaskList()`, and core-ID table formatting remain
+disabled. The ignored local `sdkconfig` carries the same non-secret build
+options alongside operator-owned credentials; it remains untracked. This
+suppression removes the FreeRTOS timer-service observer task; it does not alter
+LVGL's own internal `lv_timer` mechanism.
 
 The uploader owns one fixed 16,384-byte internal-DRAM I/O buffer and one derived
 643,116-byte PSRAM snapshot for its lifetime. Each full 16,384-byte load chunk
@@ -1757,7 +1821,7 @@ reservations at run start. Use these reproducible procedures:
 
 | Check | Procedure and pass condition |
 | --- | --- |
-| B5 | Capture the one-shot `task_census_snapshot`, relevant `task_census_entry` and `task_census_check` records, and final `task_census_verdict` before `defer_net` deletes itself. Require a nonzero complete snapshot within capacity; exactly one `audio_capture` at current/base 7, one `lvgl` at 6, one `audio_writer` at 5, one `app_cmd` at 4, two identity-distinct `swdraw` tasks at 3, one `seg_upload` at 3, one `defer_net` at 3, and zero or one `wifi_retry` at 3; and capture strictly above every listed non-capture task. Also inspect startup order: I2S plus the exact 4 MiB PSRAM ring, recorder synchronization, writer, and capture task initialize before uploader/network startup. During concurrent display, rotation, and upload load, observe no I2S read, ring allocation/publication, writer, recorder, or capture-task failure. The terminal same-run metadata/summary must report `local_gap_count == 0` and `storage_overflow_count == 0`; repeat K4, K5, and K9 under that load. A census PASS without the loaded physical checks does not establish B5. |
+| B5 | Capture the one-shot `task_census_snapshot`, relevant `task_census_entry` and `task_census_check` records, and final `task_census_verdict` before `defer_net` deletes itself. Require a nonzero complete snapshot within capacity; exactly one live `audio_capture` at current/base 7, one live `lvgl` at 6, one live `audio_writer` at 5, one live `app_cmd` at 4, two live identity-distinct `swdraw` tasks at 3, one live `seg_upload` at 3, one live `defer_net` at 3, and zero or one live `wifi_retry` at 3; and capture strictly above every listed live non-capture task. Treat only Running, Ready, Blocked, or Suspended as live; Deleted or Invalid entries are excluded and cannot contribute to PASS. In sanitized evidence, alias or hash handle addresses while preserving distinct-identity proof. Also inspect startup order: I2S plus the exact 4 MiB PSRAM ring, recorder synchronization, writer, and capture task initialize before uploader/network startup. During concurrent display, rotation, and upload load, observe no I2S read, ring allocation/publication, writer, recorder, or capture-task failure. The terminal same-run metadata/summary must report `local_gap_count == 0` and `storage_overflow_count == 0`; repeat K4, K5, and K9 under that load. A census PASS without the loaded physical checks does not establish B5. |
 | E8 | For each nominal full segment in the normal-Wi-Fi run, pair the same-run/index `segment_event=finalized` and `segment_event=acked` records. Subtract their `event_monotonic_ms` values; every finalize-to-matching-ACK interval is less than 10 seconds. Preserve the matching writer-segment and uploader-attempt aggregate records to identify which existing stages consumed the interval; those records diagnose but do not replace the pass condition. For each uploader attempt, retain the bounded socket-write call count, exact-success completed bytes, single-call maximum, reporting-only over-1-second count, failure ordinal, last signed return, and negative-return `errno`; compare their internal consistency without treating them as a timeout or behavior gate, and do not infer call-delay distribution beyond the recorded maxima and defensible lower bounds. With the 16,384-byte internal scratch and derived 643,116-byte PSRAM snapshot, record both allocation successes plus internal/PSRAM free and largest-block diagnostics; require a current full WAV to use one 643,116-byte POST, 40 writes, 643,116 completed bytes, and zero request-body `wav_fread_total_us`. Exercise load/hash, POST, matching ACK, cleanup, and retry reload behavior; require every emitted task-lifetime `uploader_task_min_free_stack_bytes` minimum to remain at least 2,048 bytes and repeat the B5 loaded capture/listening gates without imposing a new arbitrary heap threshold. |
 | G5 / E9 | While Wi-Fi remains connected and capture continues, inject representative retryable failures after the Wi-Fi gate: SHA/WAV access, HTTP-client initialization/open/write/status/read, and mismatched ACK. For each, the WAV and canonical sidecar remain, the pending count stays nonzero, and `Upload error` appears without leaving the current lifecycle state. Record the bound run/index; reconnect, retry start, Stop, refresh, sleep/wake, and an unrelated ACK must not clear it. The same run/index matching ACK must clear it before cleanup, and a pure disconnected Wi-Fi wait must not raise it. The source path is implemented; this fault-injection procedure remains physically unverified. |
 | F7 | Before K8, use the boot `esp_vfs_fat_info()` record to verify usable free space is at least 5,210,464 bytes and inspect that no segment artifacts or reservations pre-exist. Raw partition size is not a pass condition; K8 is the deciding live capacity test. |

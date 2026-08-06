@@ -8,9 +8,11 @@
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
 #include "esp_system.h"
+#include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "esp_private/freertos_idf_additions_priv.h"
 #include "esp_vfs_fat.h"
 #include "wear_levelling.h"
 #include "bsp/esp-bsp.h"
@@ -40,6 +42,29 @@
 #define APP_HEAP_DIAGNOSTICS_ENABLED 1
 #define APP_TASK_CENSUS_CAPACITY 24U
 
+#if ESP_IDF_VERSION != ESP_IDF_VERSION_VAL(6, 0, 2)
+#error "The B5 task census is coupled to ESP-IDF 6.0.2"
+#endif
+
+#if defined(CONFIG_FREERTOS_SMP) && CONFIG_FREERTOS_SMP
+#error "The B5 task census requires the legacy non-SMP FreeRTOS implementation"
+#endif
+
+#if !defined(CONFIG_IDF_TARGET_ARCH_XTENSA) || !CONFIG_IDF_TARGET_ARCH_XTENSA
+#error "The B5 task census requires the Xtensa FreeRTOS implementation"
+#endif
+
+#if !defined(CONFIG_FREERTOS_USE_TRACE_FACILITY) || !CONFIG_FREERTOS_USE_TRACE_FACILITY
+#error "The B5 task census requires the FreeRTOS trace facility"
+#endif
+
+#if defined(CONFIG_FREERTOS_USE_TIMERS) || defined(CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS) || defined(CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS)
+#error "The B5 task census requires timers and formatted/runtime statistics disabled"
+#endif
+
+_Static_assert(configNUM_CORES == 2,
+               "The B5 task census requires the legacy two-core kernel lock");
+
 typedef enum {
     APP_TASK_CENSUS_AUDIO_CAPTURE,
     APP_TASK_CENSUS_LVGL,
@@ -59,6 +84,16 @@ typedef struct {
     UBaseType_t expected_priority;
 } app_task_census_expectation_t;
 
+typedef struct {
+    TaskHandle_t handle;
+    UBaseType_t task_number;
+    UBaseType_t current_priority;
+    UBaseType_t base_priority;
+    eTaskState state;
+    int8_t expectation_index;
+    bool live;
+} app_task_census_entry_t;
+
 static const app_task_census_expectation_t app_task_census_expectations[APP_TASK_CENSUS_EXPECTATION_COUNT] = {
     [APP_TASK_CENSUS_AUDIO_CAPTURE] = {"audio_capture", 1, 1, 7},
     [APP_TASK_CENSUS_LVGL] = {"lvgl", 1, 1, 6},
@@ -71,6 +106,14 @@ static const app_task_census_expectation_t app_task_census_expectations[APP_TASK
 };
 
 static TaskStatus_t app_task_census_status[APP_TASK_CENSUS_CAPACITY];
+static app_task_census_entry_t app_task_census_entries[APP_TASK_CENSUS_CAPACITY];
+
+_Static_assert(sizeof(app_task_census_status) == 864,
+               "Reverify the ESP-IDF 6.0.2 TaskStatus_t census buffer");
+_Static_assert(sizeof(app_task_census_expectations) == 128,
+               "Reverify the ESP-IDF 6.0.2 census expectation table");
+_Static_assert(sizeof(app_task_census_entries) == 576,
+               "Reverify the bounded scalar census entries");
 
 typedef enum {
     APP_UI_STATE_STARTING,
@@ -177,6 +220,11 @@ static const char *app_task_census_state_name(eTaskState state)
 
 static int app_task_census_expectation_index(const char *task_name)
 {
+    if (task_name == NULL)
+    {
+        return -1;
+    }
+
     for (int index = 0; index < APP_TASK_CENSUS_EXPECTATION_COUNT; index++)
     {
         if (strcmp(task_name, app_task_census_expectations[index].name) == 0)
@@ -186,6 +234,11 @@ static int app_task_census_expectation_index(const char *task_name)
     }
 
     return -1;
+}
+
+static bool app_task_census_state_is_live(eTaskState state)
+{
+    return state == eRunning || state == eReady || state == eBlocked || state == eSuspended;
 }
 
 static void app_log_task_census(void)
@@ -207,11 +260,32 @@ static void app_log_task_census(void)
     }
 
     int64_t census_start_us = esp_timer_get_time();
+    prvTakeKernelLock();
     UBaseType_t task_count = uxTaskGetSystemState(app_task_census_status,
                                                   APP_TASK_CENSUS_CAPACITY,
                                                   NULL);
+    UBaseType_t bounded_task_count = task_count;
+    if (bounded_task_count > APP_TASK_CENSUS_CAPACITY)
+    {
+        bounded_task_count = APP_TASK_CENSUS_CAPACITY;
+    }
+    for (UBaseType_t task_index = 0; task_index < bounded_task_count; task_index++)
+    {
+        TaskStatus_t *status = &app_task_census_status[task_index];
+        app_task_census_entry_t *entry = &app_task_census_entries[task_index];
+        int expectation_index = app_task_census_expectation_index(status->pcTaskName);
+        entry->handle = status->xHandle;
+        entry->task_number = status->xTaskNumber;
+        entry->current_priority = status->uxCurrentPriority;
+        entry->base_priority = status->uxBasePriority;
+        entry->state = status->eCurrentState;
+        entry->expectation_index = (int8_t)expectation_index;
+        entry->live = app_task_census_state_is_live(status->eCurrentState);
+        status->pcTaskName = NULL;
+    }
+    prvReleaseKernelLock();
     int64_t census_duration_us = esp_timer_get_time() - census_start_us;
-    bool snapshot_complete = task_count > 0;
+    bool snapshot_complete = task_count > 0 && task_count <= APP_TASK_CENSUS_CAPACITY;
 
     ESP_LOGI(TAG,
              "task_census_snapshot returned_count=%" PRIu32 " capacity=%u duration_us=%" PRIi64 " complete=%s",
@@ -220,10 +294,10 @@ static void app_log_task_census(void)
              census_duration_us,
              snapshot_complete ? "true" : "false");
 
-    for (UBaseType_t task_index = 0; task_index < task_count; task_index++)
+    for (UBaseType_t task_index = 0; task_index < bounded_task_count; task_index++)
     {
-        const TaskStatus_t *status = &app_task_census_status[task_index];
-        int expectation_index = app_task_census_expectation_index(status->pcTaskName);
+        const app_task_census_entry_t *entry = &app_task_census_entries[task_index];
+        int expectation_index = entry->expectation_index;
         if (expectation_index < 0)
         {
             continue;
@@ -231,28 +305,43 @@ static void app_log_task_census(void)
 
         const app_task_census_expectation_t *expectation =
             &app_task_census_expectations[expectation_index];
+        const char *stable_name = expectation->name;
+
+        if (!entry->live)
+        {
+            ESP_LOGI(TAG,
+                     "task_census_entry name=%s handle=%p task_number=%" PRIu32 " state=%s current_priority=%" PRIu32 " base_priority=%" PRIu32 " live=false excluded=true",
+                     stable_name,
+                     (void *)entry->handle,
+                     (uint32_t)entry->task_number,
+                     app_task_census_state_name(entry->state),
+                     (uint32_t)entry->current_priority,
+                     (uint32_t)entry->base_priority);
+            continue;
+        }
+
         observed_counts[expectation_index]++;
-        if (status->uxCurrentPriority != expectation->expected_priority ||
-            status->uxBasePriority != expectation->expected_priority)
+        if (entry->current_priority != expectation->expected_priority ||
+            entry->base_priority != expectation->expected_priority)
         {
             priorities_match[expectation_index] = false;
         }
 
         if (expectation_index == APP_TASK_CENSUS_AUDIO_CAPTURE)
         {
-            capture_current_priority = status->uxCurrentPriority;
-            capture_base_priority = status->uxBasePriority;
+            capture_current_priority = entry->current_priority;
+            capture_base_priority = entry->base_priority;
         }
         else
         {
             other_task_seen = true;
-            if (status->uxCurrentPriority > maximum_other_current_priority)
+            if (entry->current_priority > maximum_other_current_priority)
             {
-                maximum_other_current_priority = status->uxCurrentPriority;
+                maximum_other_current_priority = entry->current_priority;
             }
-            if (status->uxBasePriority > maximum_other_base_priority)
+            if (entry->base_priority > maximum_other_base_priority)
             {
-                maximum_other_base_priority = status->uxBasePriority;
+                maximum_other_base_priority = entry->base_priority;
             }
         }
 
@@ -260,24 +349,24 @@ static void app_log_task_census(void)
         {
             if (observed_counts[expectation_index] == 1)
             {
-                first_swdraw_handle = status->xHandle;
-                first_swdraw_task_number = status->xTaskNumber;
+                first_swdraw_handle = entry->handle;
+                first_swdraw_task_number = entry->task_number;
             }
-            else if (status->xHandle == first_swdraw_handle ||
-                     status->xTaskNumber == first_swdraw_task_number)
+            else if (entry->handle == first_swdraw_handle ||
+                     entry->task_number == first_swdraw_task_number)
             {
                 swdraw_identities_distinct = false;
             }
         }
 
         ESP_LOGI(TAG,
-                 "task_census_entry name=%s handle=%p task_number=%" PRIu32 " state=%s current_priority=%" PRIu32 " base_priority=%" PRIu32,
-                 status->pcTaskName,
-                 (void *)status->xHandle,
-                 (uint32_t)status->xTaskNumber,
-                 app_task_census_state_name(status->eCurrentState),
-                 (uint32_t)status->uxCurrentPriority,
-                 (uint32_t)status->uxBasePriority);
+                 "task_census_entry name=%s handle=%p task_number=%" PRIu32 " state=%s current_priority=%" PRIu32 " base_priority=%" PRIu32 " live=true excluded=false",
+                 stable_name,
+                 (void *)entry->handle,
+                 (uint32_t)entry->task_number,
+                 app_task_census_state_name(entry->state),
+                 (uint32_t)entry->current_priority,
+                 (uint32_t)entry->base_priority);
     }
 
     bool verdict_pass = snapshot_complete;
