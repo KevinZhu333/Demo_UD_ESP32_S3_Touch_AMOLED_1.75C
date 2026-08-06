@@ -403,8 +403,9 @@ terminal gaps or storage overflows, and K4 operator result `No findings` across
 all 14 boundaries. This passes that prior run's B1/B3/B4/B6/B7 listening and
 continuity observations and strengthens D1-D3/D5-D6/D8 and F8 support. Exact
 sample-level F8 admission-boundary proof, filesystem/power-loss durability,
-and B5's complete loaded live-task/`swdraw` procedure remain open; the run is
-not a broader lifecycle- or demo-complete claim.
+and B5's complete loaded live-task/`swdraw` procedure were open at that
+checkpoint; the later exact-`0b080e55` run establishes B5. The prior run is not
+a broader lifecycle- or demo-complete claim.
 
 ## 5. Wi-Fi and sequential uploader
 
@@ -756,10 +757,11 @@ primary run `esp32s3-dev-273453801`. Both the 16,384-byte scratch and
 allocations succeeded after the capture-critical 4 MiB ring existed. The
 successful retry-zero transfer path passed physically; retry reload,
 negative-return `errno` capture, failure ordinal behavior, allocation failure,
-oversized-file blocking, and induced failure paths were not exercised. B5
-remains Not Established because that run did not capture complete live-task
-topology, including live `swdraw` evidence, and the later firmware census is
-still physically unrun.
+oversized-file blocking, and induced failure paths were not exercised. That
+prior run did not establish B5 because it lacked complete live-task topology,
+including live `swdraw` evidence. The later exact-`0b080e55` loaded regression
+recorded in Section 9 supplies that census and establishes B5 for that exact
+checkpoint without changing these failure-path qualifications.
 
 Measured after uploader startup, internal free/largest heap was
 `113,499 / 63,488` bytes and PSRAM free/largest was
@@ -836,8 +838,9 @@ and uploader diagnostics reported no failed result, and the run window had no
 panic, reboot, disconnect, or I2S, capture, recorder, writer, storage, or ring
 failure pattern. Terminal `local_gap_count`, `storage_overflow_count`, and
 upload retries were all zero. This is strong run-scoped B5 support, but complete
-B5 remains open because the required live task-list inspection and combined
-loaded live-task/K4 procedure were not recorded as the final B5 check.
+B5 was not established by this historical run because the required live
+task-list inspection and combined loaded live-task/K4 procedure were not
+recorded as its final B5 check.
 
 Receiver evidence contains 24 WAVs, 24 per-segment summaries, and `summary.json`.
 Indexes are exactly 1 through 24 with no missing or duplicate index; every
@@ -1247,9 +1250,9 @@ For the prior exact-`466c826` physical checkpoint, E3, E5, E7, and E8 pass;
 J5 passes for this bounded, measurement-authorized correction; J4 passes with
 qualification; G4 passes;
 G7 passes run-scoped; G8/K9 pass; G9 passes run-scoped; and K1-K7 plus K9 pass.
-B5 remains Not Established because the physical run lacked complete live-task
-topology, including live `swdraw` evidence, and the later firmware census is
-Implemented / Unverified. K8 remains Not Established and explicitly deferred.
+At that checkpoint B5 was Not Established because the physical run lacked
+complete live-task topology, including live `swdraw` evidence. K8 remains Not
+Established and explicitly deferred.
 E9 and the G5 retry/error path remain Not Established;
 the G5 count presentation has support, but the complete requirement does not.
 G6 remains Not Established, and G3 remains incomplete because controlled
@@ -1268,8 +1271,10 @@ uniqueness across reboot. These bounded results do not establish power-loss
 durability, every A1-J5 requirement, K8, or overall demo completion; the overall
 status remains **Partial / Unverified**. They are not physical evidence exact
 to the census-enabled firmware content at `039d42e`, which adds the
-B5 census and changes FreeRTOS trace/timer configuration. That firmware remains
-physically unrun and still requires the loaded B5/E8/J5/K4/K5/K9 regression.
+B5 census and changes FreeRTOS trace/timer configuration. The later
+exact-`0b080e55` checkpoint recorded in Section 9 supplies that loaded
+B5/E8/J5/K4/K5/K9 regression while preserving the prior checkpoint as the
+recorded K1-K7/K9 pass.
 
 ## 6. HTTP request and acknowledgment contract
 
@@ -1590,7 +1595,7 @@ verify the unexercised allocation-failure path.
 
 ### One-shot B5 firmware task census
 
-**Implemented / Unverified.** Tracked defaults enable only
+**Established / Pass for exact `0b080e55`.** Tracked defaults enable only
 `CONFIG_FREERTOS_USE_TRACE_FACILITY=y` for this measurement and explicitly
 disable FreeRTOS software timers. Runtime statistics and stats-formatting
 functions remain disabled; the firmware does not call `vTaskList()` or any
@@ -1696,8 +1701,8 @@ logged that it was saving new calibration data because of a checksum failure
 or outdated calibration data. That is device-initiated PHY/NVS activity,
 distinct from a host flash or storage-partition write; the log alone does not
 prove that persistence succeeded. The serial-open reset procedure establishes
-no task presence or absence. The firmware census is the implemented
-replacement measurement path, but it has not been run on the physical board.
+no task presence or absence. The later exact-`0b080e55` run used the
+firmware-census replacement measurement path successfully.
 
 Both ignored evidence roots contain sanitized-manifest subsets and private
 files, including `serial.raw.log` and `PRIVATE-SHA256SUMS.local`; they must be
@@ -1708,13 +1713,10 @@ Future sanitized census evidence must alias or hash raw task-handle addresses
 while preserving proof that the two `swdraw` identities are distinct. Raw
 serial and LAN/credential metadata are not part of the shareable bundle.
 
-B5 remains **Not Established** at the complete-requirement level. The
-source-backed table establishes the configured/requested ordering, and the
-one-shot census is Implemented / Unverified. Until its complete PASS snapshot
-is captured on the board and the loaded physical checks pass, neither source
-nor the two stopped B5 procedures—one invalidated debugger attempt and one
-serial-open reset procedure—establish both live `swdraw` workers or the
-effective runtime topology. Historical run
+The source-backed table establishes the configured/requested ordering, but
+neither source nor the two stopped B5 procedures—one invalidated debugger
+attempt and one serial-open reset procedure—established both live `swdraw`
+workers or the effective runtime topology. Historical run
 `esp32s3-dev-130129668`
 physically exercised the 16,384-byte uploader buffer with concurrent capture,
 FATFS rotation, upload, display activity, and cleanup. It reported no I2S,
@@ -1728,19 +1730,77 @@ exhausted the FATFS reserve. Post-label rerun `esp32s3-dev-498737775` reported
 zero terminal gaps and storage overflows, a 21/1,024 ring high-water, no
 capture/writer failure, and a passing K4 result under active socket-write load.
 It did not prove both `swdraw` workers live, and K5 failed because no ACK
-preceded Stop. B5 therefore remains Not Established. The change-sensitive
-label update does not alter task priority or affinity, and its loaded presence
-does not establish a B5 or E8 fix for that failed run. The prior exact-`466c826`
+preceded Stop, so that run did not establish B5. The change-sensitive label
+update does not alter task priority or affinity, and its loaded presence does
+not establish a B5 or E8 fix for that failed run. The prior exact-`466c826`
 primary `esp32s3-dev-273453801` then passed K4/K5 under concurrent display,
-capture, FATFS rotation, snapshot allocation, upload, and cleanup; ring high-water was
-`22/1,024`, terminal gaps/overflows were zero, and no I2S, recorder, writer,
-capture-resource, or allocation failure was observed. That is strong loaded
-run-scoped support, but the new census remains physically unrun and therefore
-does not yet supply the complete live-task/`swdraw` proof. B5 remains Not
-Established. The census-enabled firmware content at `039d42e`, unchanged by
-documentation-only descendants, remains physically unrun and requires the
-loaded B5/E8/J5/K4/K5/K9 regression. Heap diagnostics remain context, not an
-additional arbitrary threshold.
+capture, FATFS rotation, snapshot allocation, upload, and cleanup; ring
+high-water was `22/1,024`, terminal gaps/overflows were zero, and no I2S,
+recorder, writer, capture-resource, or allocation failure was observed. That
+was strong loaded run-scoped support but did not itself supply the complete
+live-task/`swdraw` proof.
+
+### Exact-`0b080e55` loaded B5/E8/J5 regression
+
+The authoritative sanitized package is
+`device-audio-segments/evidence/b5-e8-j5-quick-regression-20260806T084240Z`.
+Its 13-entry `SHA256SUMS.sanitized` manifest verifies fully and has SHA-256
+`b0b19a580a1de530b0ecb0c7326e831122bc35cc5c1a07f63117c5605173a996`.
+The checkpoint is exact commit
+`0b080e55bf039d49db7b5c9baf3944a6e19e6f18`, app version `0b080e5`, and run
+`esp32s3-dev-520251847`, with a `94,119 ms` session duration.
+
+B5 is **Established / Pass for exact `0b080e55`**. The complete one-shot census
+returned 16 tasks within capacity 24 in `1,648 us`. Current/base priorities
+were `audio_capture` 7/7, `lvgl` 6/6, `audio_writer` 5/5, and `app_cmd` 4/4;
+two live identity-distinct `swdraw` tasks were each 3/3; and `seg_upload` and
+`defer_net` were each 3/3. `wifi_retry` count 0 passed its permitted 0..1
+expectation. The verdict reported a complete snapshot, capture above every
+listed live non-capture task, and distinct `swdraw` identities. Required
+startup ordering passed: I2S, recorder synchronization, the exact 4 MiB PSRAM
+ring, writer, and capture task preceded network/uploader work, and the ring
+preceded uploader scratch/snapshot allocation. The loaded capture, display,
+rotation, and upload checks passed; ring, scratch, snapshot, and uploader-task
+creation succeeded; no capture-path failure was observed; and terminal
+`local_gap_count=0` and `storage_overflow_count=0`. K4, K5, and K9 also passed
+under that load.
+
+E8 passed for all `9/9` full segments. Finalize-to-matching-ACK latency was
+`3.156 / 3.495333 / 4.040 s` minimum/mean/maximum. Every full WAV was exactly
+643,116 bytes, used 40 writes, completed exactly 643,116 request-body bytes,
+reported zero request-body FATFS reread, used retry 0, and had no failed write.
+Receiver indexes were exactly `1..10`, with no missing, duplicate, reordered,
+or checksum-invalid artifacts. Pending peaked at 1, returned to zero
+`1,970 ms` after Stop, and final cleanup completed `2,242 ms` after Stop.
+
+J5 passed for this bounded regression: the 4 MiB ring, 16,384-byte internal
+scratch, 643,116-byte PSRAM snapshot, and uploader task were created
+successfully, and uploader task-lifetime minimum free stack was 4,184 bytes.
+This does not create a heap threshold or establish broad memory safety,
+allocation-failure behavior, retry reload, or other induced failure/recovery
+paths.
+
+K4's operator result was exactly `No findings` across boundaries 1→2 through
+9→10. The sanitized package excludes receiver audio, so this remains
+operator-attributed, private-backed evidence rather than publicly replayable
+audio evidence. For K5, segment 4's matching ACK arrived `49,119 ms` before
+Stop while capture and the visible UI both remained Recording. For K9, one
+double-tap woke the sleeping display without emitting a Start or Stop command;
+after refresh, visible Uploaded/Pending `4/0` matched structured counts while
+the UI remained Recording.
+
+The approximately 65-second quick-run target overran because the single
+operator Stop arrived later; that does not invalidate the B5, E8, J5, K4, K5,
+or K9 results. This run lasted only `94.119 s`, so it does not establish K1;
+that is a run-scoped result and does not demote the prior exact-`466c826`
+primary recorded as the K1-K7/K9 pass. K8 remains deferred and unrun. Ten
+`HTTP_HEADER` buffer diagnostics occurred, one per successful POST, so the
+result is zero capture-path failures, not zero errors. Nine Wi-Fi disconnect
+notices occurred more than 11 minutes after successful cleanup during idle
+observation; zero occurred from Start through cleanup. E9/G5, G6, controlled
+G3 Offline presentation, retry/failure and recovery paths, durability, and the
+other documented normative gaps remain open. The overall demo remains
+**Partial / Unverified**.
 
 ## 10. Configuration and secret boundaries
 
@@ -1825,10 +1885,12 @@ covers K8, and targeted checks supply any A1-J5 evidence not established by
 those runs. The prior exact-`466c826` primary `esp32s3-dev-273453801`
 physically passed K1-K7 and K9. K8 is explicitly deferred; it was not run and
 has not passed. Neither that prior primary nor the successful positive-path
-second-session check alone completes the demo. The census-enabled firmware
-content at `039d42e`, unchanged by documentation-only descendants, has no
-physical run exact to that firmware content and still requires the loaded
-B5/E8/J5/K4/K5/K9 regression.
+second-session check alone completes the demo. The later exact-`0b080e55`
+physical checkpoint `esp32s3-dev-520251847` establishes B5 and repeats
+E8/J5/K4/K5/K9 successfully under the census-enabled loaded topology. Its
+`94,119 ms` duration does not establish K1, so the prior exact-`466c826`
+primary remains the recorded K1-K7/K9 pass; evidence is not combined into a
+same-build K1-K9 claim.
 
 Evidence should include the run ID, receiver `summary.json`, ordered WAV files,
 timestamped device lifecycle records, observed UI counts and states, timing,
@@ -1903,31 +1965,29 @@ evidence and every K1-K9 condition needs physical-board evidence.
 
 The overall demo remains **Partial / Unverified**. The bounded uploader
 snapshot correction physically passed E8 and J5 for the prior exact-`466c826`
-physical checkpoint. The census-enabled firmware content at `039d42e`,
-unchanged by this documentation-only correction, adds the B5 census and changes
-FreeRTOS trace/timer configuration; it has no physical run exact to that
-firmware content and still requires the loaded B5/E8/J5/K4/K5/K9 regression.
-The prior bounded pass
-does not establish B5, K8, the unexercised retry/failure paths, all A1-J5
+physical checkpoint. The later exact-`0b080e55` checkpoint establishes B5 and
+repeats E8, J5, K4, K5, and K9 successfully under the census-enabled loaded
+topology. Its `94,119 ms` duration does not establish K1, and it does not
+establish K8, the unexercised retry/failure and recovery paths, all A1-J5
 requirements, or overall completion.
 
 | Area | Status | Evidence or gap |
 | --- | --- | --- |
 | Board, display, microphone/I2S, wear-levelled FATFS initialization | **Implemented; prior exact-`466c826` run-scoped physical support** | The prior exact-`466c826` primary `esp32s3-dev-273453801` exercised the target board, FATFS, display, microphone/I2S, Wi-Fi, snapshot uploader, and receiver concurrently with no disconnect, panic, reset, capture/writer/allocation failure, gap, or overflow. J4 passes with qualification; wider acceptance remains open. |
-| PSRAM ring and writer startup | **Implemented; prior exact-`466c826` run-scoped physical support** | The fixed 4 MiB ring and priority-5 writer initialized before upload work in the prior exact-`466c826` primary. Ring high-water was `22/1,024`; full cadence mean was `10.049692 s`; no writer/allocation failure occurred. The later one-shot task census is Implemented / Unverified. |
+| PSRAM ring and writer startup | **Implemented; physical support at exact `466c826` and `0b080e55` checkpoints** | The fixed 4 MiB ring and priority-5 writer initialized before upload work in both checkpoints. The exact-`0b080e55` startup-order and loaded checks passed, and its complete one-shot census returned 16 tasks within capacity 24 in `1,648 us`. |
 | PCM WAV creation, Stop boundary, and nominal 10-second rotation | **Implemented / Unverified** | The prior exact-`466c826` primary produced fourteen 10.048-second full segments plus one 512 ms Stop partial, exact indexes `1..15`, a 4 ms duration difference, and K4 `No findings`. D1-D3/D5-D6/D8 and I5/I6 retain that prior run-scoped support; exact sample-level F8 admission-boundary proof remains incomplete. |
 | STA Wi-Fi, status, and Start gate | **Implemented / Unverified** | E3 passed in the prior exact-`466c826` primary through observed Connecting/Start-disabled then Connected/Ready/Start-enabled states. G4 passed; controlled Offline presentation was not exercised, so G3 remains incomplete. |
-| Capture priority / B5 | **Not Established; census Implemented / Unverified** | Source ordering is configured correctly; the fixed one-shot census now checks complete task identities and current/base priorities without changing runtime control. The two stopped B5 procedures—one invalidated debugger attempt and one serial-open reset procedure—did not establish the required mapping/run, and the firmware census is physically unrun. The prior exact-`466c826` primary passed K4/K5 with ring high-water `22/1,024`, successful allocations, and zero capture failures/gaps/overflows, but B5 still requires a census PASS plus the loaded physical regression. |
+| Capture priority / B5 | **Established / Pass for exact `0b080e55`** | The complete census passed with `audio_capture` 7/7 above `lvgl` 6/6, `audio_writer` 5/5, `app_cmd` 4/4, two distinct `swdraw` tasks at 3/3, `seg_upload` 3/3, `defer_net` 3/3, and permitted `wifi_retry` count 0. Startup order and the loaded capture/display/rotation/upload checks passed with zero capture-path failures and terminal gap/overflow counts zero; K4/K5/K9 also passed. The two earlier stopped procedures remain preserved as failed history. |
 | Storage/ring failure / F6 | **Implemented / Unverified** | Source behavior and historical `esp32s3-dev-430086770` storage-exhaustion support remain. F6 was not exercised in the prior exact-`466c826` run, and wider fault coverage remains unverified. |
 | Sequential upload and closed-file isolation | **Implemented; E7 Pass** | In the prior exact-`466c826` checkpoint, one worker delivered and cleaned exact retry-zero FIFO indexes `1..15` and then `1..7`. Lowest-index selection and active-WAV exclusion remain implemented; oversized-file blocking and retry reload still require physical fault testing. |
-| E8 uploader diagnostics and snapshot | **Pass for prior exact-`466c826` checkpoint** | The prior primary's full segments passed E8 `14/14` at `2.808 / 4.079786 / 7.495 s` min/mean/max. Full requests were 643,116 bytes in 40 writes with zero request-body FATFS reread. Socket work remained material, and retry/failure paths were not exercised. |
-| Uploader scratch/snapshot allocation | **Physically passed for bounded correction** | In the prior exact-`466c826` checkpoint, the 16,384-byte internal scratch and 643,116-byte PSRAM snapshot both allocated after the ring. After uploader start, internal free/largest was `113,499 / 63,488` and PSRAM free/largest was `2,070,544 / 2,064,384`; no arbitrary threshold or broad memory-safety claim is inferred. |
+| E8 uploader diagnostics and snapshot | **Pass for exact `466c826` and `0b080e55` checkpoints** | The prior primary passed `14/14`; exact `0b080e55` passed `9/9` at `3.156 / 3.495333 / 4.040 s` min/mean/max. Each exact-`0b080e55` full request was 643,116 bytes in 40 writes with exact completed bytes, zero request-body FATFS reread, retry 0, and no failed write. Retry/failure paths remain unexercised. |
+| Uploader scratch/snapshot allocation | **Physically passed for bounded correction and exact-`0b080e55` regression** | Exact `0b080e55` repeated successful ring, 16,384-byte scratch, 643,116-byte snapshot, and uploader-task creation with a 4,184-byte minimum free stack. No heap threshold, broad memory-safety conclusion, or verified allocation/retry failure behavior is inferred. |
 | Finalized retention / F1 | **Partial / Unverified** | Prior exact-`466c826` primary indexes `1..15` and secondary indexes `1..7` remained through matching ACK and cleanup, strengthening qualified run-scoped support. The prior panic-reboot result still leaves pre-ACK reboot readability and filesystem/power-loss durability incomplete. |
 | ACK-driven deletion / F2 | **Implemented; physically passed** | In the prior exact-`466c826` checkpoint, matching ACK drove exact WAV/sidecar cleanup for primary `1..15` and secondary `1..7`. Cleanup-failure retry without reposting remains statically implemented but physically untested. |
 | Retry metadata and interrupted commit recovery | **Implemented / Unverified** | Canonical metadata is write-once, retries update RAM/headers, and a valid temporary sidecar can be promoted; failure/reboot behavior needs physical proof. |
 | Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | Prior exact-`466c826` ordered delivery and cleanup strengthen run-scoped F5 no-loss support. Scanning/recovery and non-formatting mount failure exist, but recovery/fault injection was out of scope and wider power-loss/filesystem durability plus F3 remain unresolved. |
 | Sixty-second outage capacity / F7 | **Partial / Unverified** | The prior exact-`466c826` checkpoint's empty FATFS reported `7,237,632` usable free bytes, passing the `5,210,464`-byte K8 precondition. The 60-second outage/catch-up run is explicitly deferred and was not performed. |
-| Lifecycle and primary acceptance evidence | **Partial / Unverified overall** | The prior exact-`466c826` primary passed E3, E5, E7, E8, G4, G7 run-scoped, G8/K9, J5 for the bounded correction, and K1-K7/K9. The census-enabled firmware at `039d42e` remains physically unrun; B5, K8, retry/failure injection, recovery, the loaded regression, and overall completion remain open. |
+| Lifecycle and primary acceptance evidence | **Partial / Unverified overall** | The prior exact-`466c826` primary remains the recorded K1-K7/K9 pass. Exact `0b080e55` establishes B5 and repeats E8/J5/K4/K5/K9 but is only 94.119 seconds, so it does not establish K1. K8, retry/failure injection, recovery, and overall completion remain open. |
 | Minimal receiver | **Implemented** | Route, fail-closed token validation, idempotence, artifacts, summaries, conflict handling, and the injective/path-safe run-directory mapping with exact identity and length checks are receiver-tested. |
 | Start/Stop-only interface | **Implemented** | No Play or local playback path remains. |
 | Wi-Fi status and upload counts | **Implemented / Unverified** | E3 and G4 passed in the prior exact-`466c826` primary; its Recording counts matched structured `7/0`, and Complete reached `15/0`. Count presentation supports G5, but controlled Offline was not exercised and complete G3/G5 requirements remain Not Established/incomplete. |
@@ -1938,9 +1998,9 @@ requirements, or overall completion.
 | Receiver run namespace / H3 | **Implemented** | Canonical lowercase IDs remain compatible; every other accepted exact UTF-8 ID has a disjoint hex directory, with alias/path/case tests. |
 | Completion UI | **Implemented; run-scoped physical pass** | The prior exact-`466c826` primary and secondary observed Complete only after exact ACK and cleanup events. This supports G7/G9 without treating session Complete as A2 demo completion; G6 remains open. |
 | Configuration and secret handling | **Partial** | Receiver token enforcement fails closed and local `sdkconfig` is ignored, but the configured SSID is currently logged. |
-| Display sleep and double-tap wake | **G8/K9 Pass** | During the prior exact-`466c826` primary Recording, one double-tap woke the slept display without Start/Stop and showed structured counts `7/0`. |
+| Display sleep and double-tap wake | **G8/K9 Pass; repeated at exact `0b080e55`** | The prior exact-`466c826` primary passed at counts `7/0`. Exact `0b080e55` repeated one-double-tap wake with no Start/Stop command and visible/structured Recording counts matching at `4/0`. |
 | Prior exact-`466c826` K acceptance set | **K1-K7 and K9 Pass; K8 Not Established / deferred** | Primary duration, exact artifacts, duration agreement, K4 listening, upload overlap, bounded backlog, final-partial timing, and sleep/wake/count checks passed. No outage/catch-up test was run. |
-| A1-J5 plus K1-K9 completion gate | **Partial / Unverified** | B5, K8, E9/G5, G6, G3, durability/recovery, and other normative gaps remain; the demo must not be declared complete. |
+| A1-J5 plus K1-K9 completion gate | **Partial / Unverified** | K8, E9/G5, G6, controlled G3 Offline presentation, durability/recovery, and other normative gaps remain; the demo must not be declared complete. |
 
 ## 13. Key tradeoffs
 
@@ -1969,7 +2029,7 @@ requirements.
 | A4 | Sections 1, 2, 11 | The supported board completed the prior exact-`466c826` FATFS capture/upload run; remaining acceptance evidence is incomplete |
 | B1, B3, B4 | Sections 4, 11 | Historical evidence remains preserved; the prior exact-`466c826` primary `esp32s3-dev-273453801` kept the stereo PCM path and passed K4 across all 14 boundaries with operator result exactly `No findings` |
 | B2 | Sections 1, 4, 6 | Implemented 16 kHz, PCM16, two-channel path |
-| B5 | Sections 4, 5, 9, 11, 12 | The prior exact-`466c826` primary passed loaded K4/K5 with ring high-water `22/1,024`, successful ring/scratch/snapshot allocations, and zero capture failures/gaps/overflows. The one-shot firmware topology census is Implemented / Unverified after two stopped B5 procedures—one invalidated debugger attempt and one serial-open reset procedure—and remains physically unrun, so B5 remains Not Established |
+| B5 | Sections 4, 5, 9, 11, 12 | Established / Pass for exact `0b080e55`: the complete 16-of-24 task census passed in `1,648 us` with capture 7/7 above every listed live non-capture task, two distinct `swdraw` tasks at 3/3, permitted `wifi_retry` count 0, required startup ordering, loaded capture/display/rotation/upload checks, zero capture-path failures, terminal gaps/overflows zero, and repeated K4/K5/K9 passes. The two stopped procedures remain preserved as failed history |
 | B6, B7 | Sections 4, 9, 11 | The prior exact-`466c826` primary delivered exact ordered indexes `1..15` with no loss/reorder/checksum failure and K4 `No findings`; exact sample-level F8 proof remains open |
 | B8 | Sections 1, 13 | Implemented by absence of DSP |
 | C1, C5 | Sections 1, 4, 13 | Implemented uncompressed first proof |
@@ -1983,7 +2043,7 @@ requirements.
 | E4, E5, E7 | Sections 4, 5, 8, 9 | The prior exact-`466c826` primary passed E5/E7 with ACKs during continued recording and exact FIFO indexes `1..15`; E4 outage behavior remains unverified and K8 is unrun |
 | E9 | Sections 3, 4, 5, 8, 11 | Exact-identity retry/error source paths remain implemented. The post-label run visually showed `Upload error` after Stop and no error after drain, but persistence through the exact ACK was not continuously observed and the fault matrix was unrun; E9 remains Not Established |
 | E6 | Sections 2, 6 | Implemented HTTP POST only |
-| E8 | Sections 4, 5, 11, 12 | The prior exact-`466c826` primary passed `14/14`; finalize-to-ACK latency was `2.808 / 4.079786 / 7.495 s` min/mean/max, full requests used 40 writes and zero request-body FATFS reread, and the diagnostic run remains preserved as the `1/7` before snapshot |
+| E8 | Sections 4, 5, 9, 11, 12 | The prior exact-`466c826` primary passed `14/14`; exact `0b080e55` repeated `9/9` at `3.156 / 3.495333 / 4.040 s` min/mean/max. Every exact-`0b080e55` full request was 643,116 bytes in 40 writes with exact completed bytes, zero request-body FATFS reread, retry 0, and no failed write; induced failures remain unexercised |
 | E10 | Sections 2, 10 | Same-LAN HTTP implemented; public use requires HTTPS |
 | F1 | Sections 4, 6, 8, 12 | Partial/unverified; the prior exact-`466c826` primary `1..15` and secondary `1..7` strengthen qualified run-scoped retention-through-ACK/cleanup support, while wider power-loss durability remains incomplete |
 | F2 | Sections 6, 8, 12 | Implemented and physically passed in the prior exact-`466c826` checkpoint through exact ACK-driven cleanup for primary `1..15` and secondary `1..7`; cleanup-failure retry remains physically untested |
@@ -2008,9 +2068,9 @@ requirements.
 | I4 | Sections 6, 10, 11 | Implemented demo-token boundary with fail-closed receiver tests |
 | I5, I6 | Sections 3, 4, 8 | Prior exact-`466c826` physical evidence shows explicit Start, awake Recording, one Stop, and nonempty final-partial delivery; exact F8 sample-admission proof and Offline/local-recording presentation remain incomplete |
 | I7, I8 | Sections 7, 10 | Implemented raw-audio/manual-retention demo boundary |
-| J1, J2, J3, J5 | Sections 1, 5, 9, 13 | J1-J3 remain fixed scope constraints. J5 passes for the prior exact-`466c826` bounded measurement-authorized snapshot correction: allocations succeeded with headroom, E8 passed, and core capture stayed healthy without a new heap threshold |
-| J4 | Sections 5, 11 | Pass with qualification for the prior exact-`466c826` run: the target board, microphone/I2S, FATFS, display, Wi-Fi, sequential snapshot upload, and receiver operated concurrently; wider demo acceptance and B5 remain open |
-| K1, K2, K3, K4 | Section 11 | The prior exact-`466c826` primary passed: `141,180 ms`; exact independent `1..15`; 4 ms duration difference; and operator `No findings` across 14 boundaries |
-| K5, K6, K7 | Sections 5, 8, 11 | The prior exact-`466c826` primary passed: ACKs overlapped Recording; pending peaked at 2 and reached zero 8,845 ms after Stop; nonempty partial ACK arrived at the same Stop-relative point |
+| J1, J2, J3, J5 | Sections 1, 5, 9, 13 | J1-J3 remain fixed scope constraints. J5 passes for the prior exact-`466c826` bounded correction and exact-`0b080e55` regression: ring, scratch, snapshot, and uploader-task creation succeeded, E8 passed, and minimum uploader free stack was 4,184 bytes. No heap threshold, broad memory-safety claim, or allocation/retry failure proof is inferred |
+| J4 | Sections 5, 9, 11 | Pass with qualification: the exact-`0b080e55` loaded regression repeated target-board capture, display, FATFS rotation, Wi-Fi, sequential snapshot upload, and receiver operation with zero capture-path failures. Wider demo acceptance remains open |
+| K1, K2, K3, K4 | Sections 9, 11 | The prior exact-`466c826` primary remains the recorded K1-K4 pass: `141,180 ms`; exact independent `1..15`; 4 ms duration difference; and operator `No findings` across 14 boundaries. Exact `0b080e55` repeated K4 with `No findings` across boundaries 1→2 through 9→10, but its `94,119 ms` duration does not establish K1 |
+| K5, K6, K7 | Sections 5, 8, 9, 11 | The prior exact-`466c826` primary remains the recorded K5-K7 pass. Exact `0b080e55` repeated K5 when segment 4 ACKed `49,119 ms` before Stop while capture and UI remained Recording; pending peaked at 1 and reached zero `1,970 ms` after Stop, with cleanup complete after `2,242 ms` |
 | K8 | Sections 5, 8, 11, 12 | The prior exact-`466c826` usable-space precondition passed at 7,237,632 bytes; the separate 60-second outage/catch-up run is explicitly deferred, unrun, and unverified |
-| K9 | Sections 3, 11, 12 | Passed in the prior exact-`466c826` primary: the Recording display slept, one double-tap woke it without Start/Stop, and refreshed Uploaded/Pending `7/0` matched structured state |
+| K9 | Sections 3, 9, 11, 12 | Passed in the prior exact-`466c826` primary and repeated at exact `0b080e55`: one double-tap woke the sleeping Recording display without a Start/Stop command, and visible `4/0` matched structured uploaded/pending counts |
