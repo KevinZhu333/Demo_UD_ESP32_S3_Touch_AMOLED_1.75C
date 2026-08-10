@@ -182,6 +182,15 @@ must never overwrite the storage partition.
 | F7 | The device must buffer at least 60 continuous seconds of Wi-Fi outage while recording; this is a short-outage promise, not hours of offline recording. |
 | F8 | Stop defines an exact PCM-admission boundary: a buffer already admitted to an in-progress recorder write may finish. Once Stop acquires the recorder/session lock, no later buffer is admitted; a buffer already read from I²S but not yet admitted, and every later buffer, is discarded. Low-level I²S may continue to drain outside the stopped session, but discarded PCM is never persisted or transmitted. Pending finalized uploads may continue afterward. |
 
+Under F4, reboot recovery may remove an exact-name segment WAV only when both
+the canonical and temporary metadata sidecars are absent, `stat()` succeeds,
+and the file size is exactly zero. Such an entry contains no persisted PCM and
+is an interrupted active placeholder, not a finalized segment. Any nonzero
+bare WAV, failed or ambiguous size check, metadata-bearing artifact, or other
+ambiguous combination must remain preserved and block Start for explicit local
+recovery. This exception is not acknowledgment-driven deletion and does not
+relax F1, F3, or F5.
+
 ### 6.7 Device interface
 
 | ID | Requirement |
@@ -232,6 +241,33 @@ must never overwrite the storage partition.
 | J3 | Bluetooth headphones and speaker playback are outside this proof. |
 | J4 | Microphone capture, Wi-Fi, and concurrent upload must be tested on the physical board, not only through software tests. |
 | J5 | Memory and power are optimized only if measurements show they prevent the core loop from working. |
+
+Under J5, one controlled Wi-Fi power-save experiment is permitted for the
+measured associated-link upload stalls: compare the ESP-IDF default
+`WIFI_PS_MIN_MODEM` against explicit `WIFI_PS_NONE` as the sole firmware
+variable, using USB power with the board, access point, receiver, endpoint,
+placement, and target duration held fixed. The experiment does not authorize
+network reconfiguration or a storage erase. `WIFI_PS_NONE` is not part of the
+accepted demo behavior unless the physical A/B evidence supports promotion.
+
+The August 10 comparison completed without supporting that promotion. Explicit
+`WIFI_PS_NONE` still failed E8 for 10 of 183 full segments and still exceeded
+K6's pending limit with a peak of 3. It is therefore not accepted demo
+behavior; the required firmware continues to use ESP-IDF's default station
+power-save behavior. This result does not relax E8, K6, or any other acceptance
+condition.
+
+Under E8 and E9, HTTP connect, transport-poll, read, and write operations use a
+5-second no-progress timeout. This is not a whole-request deadline: a request
+making partial progress may take longer. For each selected segment, its first
+detected transport no-progress timeout while Wi-Fi still reports Connected is
+retried after 1 second. Repeated timeouts, other retryable failures, and offline
+states use the existing 5-second delay. The single uploader must close the
+failed client and retry the same durable lowest-index WAV with the same
+run/index/content identity; it must revalidate and reload the file, retain it
+through failure, preserve ordered delivery and idempotence, and delete it only
+after a matching acknowledgment. This bounded retry policy does not relax E8's
+finalize-to-acknowledgment limit.
 
 ## 7. End-to-end demo journey
 

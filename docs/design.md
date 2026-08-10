@@ -322,6 +322,13 @@ finalized WAV, and promotes it only when the canonical sidecar does not exist.
 If Stop finds that no PCM buffer was admitted, the zero-data placeholder is
 removed; it is not a finalized segment and does not increment finalized or
 pending evidence counts.
+On reboot, the recovery scanner applies the same classification narrowly to a
+bare exact-name WAV: only when neither metadata form exists, `stat()` succeeds,
+and the length is exactly zero does it remove the interrupted active
+placeholder. It preserves every nonzero or size-ambiguous bare WAV. The
+recorder then performs the normal startup namespace scan; this cleanup
+neither uploads the entry nor increments finalized, pending, ACK, or cleanup
+evidence counts.
 Canonical metadata is a write-once snapshot: retry counters advance only in
 RAM and the HTTP headers, so retries never truncate, delete, or replace the
 sidecar. The metadata records run ID, index, nominal start time, byte count,
@@ -409,6 +416,137 @@ a broader lifecycle- or demo-complete claim.
 
 ## 5. Wi-Fi and sequential uploader
 
+### Wi-Fi power-save A/B — Completed / Rejected
+
+The August 7 exact-current physical runs showed long HTTP-body write stalls
+while association remained up. The approved J5 diagnostic therefore compared
+ESP-IDF 6.0.2's default `WIFI_PS_MIN_MODEM` with explicit `WIFI_PS_NONE` as the
+sole firmware variable. Both August 10 arms used USB power with the same board,
+access point, receiver endpoint, placement, and target duration. No IP, SSID,
+access-point, router, host-network, storage, segment, uploader, retry, timeout,
+or task-priority setting changed. Boot evidence confirmed power-management type
+1 for the baseline and type 0 plus the explicit experimental log for the
+candidate.
+
+| Physical result | Default `MIN_MODEM` | Experimental `NONE` |
+| --- | ---: | ---: |
+| Session duration | `1,830.646 s` | `1,842.811 s` |
+| Full segments / final partial | `182 / 1.920 s` | `183 / 4.032 s` |
+| E8 full segments passing | `160/182` | `173/183` |
+| E8 failures | `22` | `10` |
+| Finalize-to-ACK median / p95 / maximum | `3.648 / 24.266 / 37.756 s` | `3.674 / 11.646 / 27.012 s` |
+| Maximum single socket write | `32.368 s` | `22.294 s` |
+| Derived pending peak | `4` | `3` |
+| Terminal pending zero after Stop | `3.692 s` | `1.695 s` |
+| Final-partial ACK after Stop | `3.692 s` | `1.695 s` |
+
+Both arms retained exact indexes and all receiver artifacts, ended with zero
+retry, local-gap, storage-overflow, I2S-error, or recording-period disconnect
+events, and kept the receiver reachable in every one-second in-session host
+probe. Those probes establish host-to-receiver availability, not board-path
+reachability. Both final partials passed K7. Both arms failed E8 and K6; the
+candidate still contained a `22.294 s` synchronous socket write and never
+exercised the existing failure retry path because every slow request eventually
+returned `ESP_OK`.
+
+`WIFI_PS_NONE` reduced the observed severe tail in this one sequential
+comparison, but its median finalize-to-ACK time was flat, its socket-total p95
+worsened from `3.306 s` to `3.866 s`, and socket writes over one second rose
+from 21 to 35. One arm per mode cannot establish causality, and the candidate
+did not satisfy its adoption gate. Explicit `WIFI_PS_NONE` is therefore **not
+adopted**. The accepted firmware makes no `esp_wifi_set_ps()` call and retains
+ESP-IDF's default `WIFI_PS_MIN_MODEM`; E8 and K6 remain open for a deterministic
+bounded slow-operation/retry correction.
+
+### Bounded transport no-progress retry — Fault path verified / normal E8/K6 rejected
+
+The approved correction keeps the existing synchronous HTTP client and single
+priority-3 uploader. `esp_http_client_config_t.timeout_ms` changes from
+`30,000` to `5,000`. In ESP-IDF 6.0.2 this value is applied separately to
+connect and each transport poll/read/write operation. It therefore bounds one
+operation that makes no progress; it does not impose a five-second whole-POST
+deadline, and repeated partial writes can still make a request last longer.
+
+A zero-length body-write result, a negative body-write result with a socket
+timeout errno, a response-header no-data timeout, or an ACK-body no-data
+timeout becomes `ESP_ERR_TIMEOUT`. For each selected segment, its first such
+explicitly detected HTTP transport timeout uses a `1,000 ms` delay only when
+`wifi_manager_is_connected()` still reports true. The uploader records that
+policy in the existing one-per-attempt warning, closes and cleans up the failed
+HTTP client, releases and reacquires the same path reservation, and retries the
+same segment. A second timeout, any non-timeout failure, or a disconnected
+state uses the existing `5,000 ms` delay. The fast path is bounded to once per
+selected segment and never changes FIFO selection.
+
+An incomplete, oversized, embedded-NUL, trailing-garbage, or non-integral-index
+ACK body is rejected before identity matching, so a valid JSON prefix cannot
+authorize cleanup. The retry reloads and hashes the immutable durable WAV
+rather than treating the PSRAM snapshot as authoritative across attempts. The
+WAV and canonical sidecar
+remain untouched, retry/failure counters advance once, and the same-run/index
+`Upload error` latch remains until a matching checksum-bound ACK. Cleanup and
+deletion remain unreachable from the timeout path.
+
+The exact-candidate auxiliary run `esp32s3-dev-994774787` physically verified
+the body-timeout recovery path. Attempt `11.0` sent `147,456/643,116` bytes and
+returned `ESP_ERR_TIMEOUT`; the warning selected
+`retry_policy=connected_timeout_fast retry_delay_ms=1000`, and attempt `11.1`
+began about `1,004 ms` later with the same identity. It ACKed and cleaned once
+before the FIFO advanced. Capture continued, all exact indexes `1..20` and
+receiver checksums passed, the retry count was one, gap/overflow counts were
+zero, and the `2.304 s` final partial ACKed `14.289 s` after Stop. K3 differed
+by `54 ms`. This establishes fault-path retention, retry, FIFO ordering, and
+terminal drain; visual `Upload error`, repeated/offline timeout policy, K4,
+K8, and the clean normal-network gate remain unverified.
+
+It does **not** establish a strict five-second public-call bound or solve
+E8/K6. The controlled run observed successful or timed-out public write calls
+lasting `8.231-10.285 s`. After receiver reachability recovered, segment 15
+still took `25.137 s` while 102 consecutive host probes returned HTTP 200.
+Only `9/19` full segments met E8 in this intentionally impaired run, and
+pending peaked at five. The correction is therefore fault-path verified but
+provisional until a clean 30-minute normal-Wi-Fi run passes E8 and K6.
+
+The subsequent non-impaired normal-Wi-Fi run `esp32s3-dev-261994791`
+conclusively rejected that provisional latency claim before the planned
+30-minute duration. The operator began at Ready / Connected / Uploaded 0 /
+Pending 0 and stopped after `791.926 s`, once E8 and K6 had already failed. The
+run produced 78 full 10.048-second segments plus one nonempty 8.192-second
+partial. Its full-segment finalize-to-ACK distribution was `2.548 s` minimum,
+`4.340 s` median, `17.818 s` p90, `24.187 s` p95, and `27.526 s` maximum.
+Segments 57 through 65 failed E8, leaving `69/78` passes, and derived pending
+peaked at three.
+
+The sole failed attempt was segment 57 retry zero. It returned
+`ESP_ERR_TIMEOUT` after `13.106 s`; its one public body-write call returned
+zero bytes after `10.602 s`. Retry one began after the implemented one-second
+fast delay and retained the same run/index, but its successful request still
+contained a `10.435 s` public write and completed only after `14.479 s`.
+Segment 57 ACKed `27.526 s` after finalization, and the FIFO backlog caused the
+following eight full segments to fail E8. There was no recording-period Wi-Fi
+disconnect, reset, panic, I2S, writer, finalization, gap, or overflow evidence;
+all 795 in-run host-to-receiver probes were HTTP 200. This isolates the
+observed result as associated upload-path latency rather than receiver outage
+or capture loss.
+
+Retention and terminal behavior passed. Exact receiver indexes `1..79`, all
+WAV sizes/headers/metadata/SHA-256 values, and the ordered PCM concatenation
+validated. Receiver audio was `791.936 s`, a `10 ms` difference from the device
+session. Pending was zero before Stop; the 8.192-second partial ACKed `2.698 s`
+after Stop and cleaned once at `2.991 s`. K7 passed, while E8 and K6 failed.
+Receiver `proof_pass=true` is artifact-integrity evidence only. The run ended
+after 13 minutes because the failure was irreversible, so it rejects this
+candidate but does not establish a completed 30-minute soak.
+
+The current five-second build is retained as a safe same-identity retry and
+presentation fallback, not as an accepted E8/K6 correction or a Wi-Fi fix. A
+two-second value is not implied by this result: retry one's `10.435 s`
+successful write could instead become a second timeout followed by the slower
+standard delay. Testing that value would require a new idea/spec/design
+experimental decision. A strict aggregate deadline would require wider
+transport ownership than the current synchronous client and is deferred beyond
+the presentation.
+
 ### Required design
 
 - ESP-IDF initializes one STA/client interface and automatically joins the
@@ -447,12 +585,15 @@ claims Connected before IP acquisition and fails Start closed as disconnect is
 published.
 
 The uploader is one priority-3 task with an eight-entry in-memory queue used
-only as a wake hint. It waits up to 15 seconds for Wi-Fi, uses a 30-second HTTP
-timeout, and waits 5 seconds after a failed attempt. After either a queue
-receive or a one-second timeout, the worker scans the union of WAV, canonical
-metadata, and temporary-metadata names and selects the lowest pending index.
-Queue overflow is nonfatal because the durable filesystem scan remains
-authoritative; a later queued identity never bypasses an earlier durable one.
+only as a wake hint. It waits up to 15 seconds for Wi-Fi and uses the
+implemented 5-second per-operation HTTP no-progress timeout. The first detected
+timeout for one selected segment waits 1 second when Wi-Fi still reports
+Connected; repeated timeouts, other failures, and offline states wait 5
+seconds. After either a queue receive or a one-second timeout, the worker scans
+the union of WAV, canonical metadata, and temporary-metadata names and selects
+the lowest pending index. Queue overflow is nonfatal because the durable
+filesystem scan remains authoritative; a later queued identity never bypasses
+an earlier durable one.
 
 Before hashing or transport, the filesystem-selected candidate path reserves
 the WAV name, rejects an active-path conflict, requires parseable canonical
@@ -508,6 +649,13 @@ minimum free stack, sampled after selection/reservation, SHA, HTTP open, body
 send, ACK parsing, and cleanup or failure release as those stages are reached.
 Every attempt, including a pre-POST failure, reports the minimum from its
 reached boundaries; there is no per-chunk stack log.
+
+Each failed-attempt warning also records `retry_delay_ms` and `retry_policy`.
+`connected_timeout_fast` means the one permitted 1-second connected-timeout
+retry for that selected segment; `standard` means 5 seconds. The preceding
+aggregate record uses `result=ESP_ERR_TIMEOUT`; a body timeout also has a
+nonzero failed-call ordinal and `socket_write_last_return=0`. Response-header
+and ACK-body timeout warnings identify their stage without per-write logging.
 
 The appended socket-write fields are a **measurement-only E8 diagnostic**.
 `socket_write_call_count` counts every existing
@@ -1398,12 +1546,12 @@ demo.
 | Event | Required behavior | Current status |
 | --- | --- | --- |
 | Brief Wi-Fi loss | Keep recording; retain and later drain closed segments. | Retry and Offline/local-recording presentation implemented; physical E4/K8 behavior remains unverified and K8 is deferred. |
-| Connected upload-work or ACK failure | Preserve WAV/metadata and retry sequentially; latch the identity-bound nonterminal UI error until its matching ACK. | Implemented from SHA/file/client/HTTP/ACK work after the Wi-Fi gate, with a 5-second retry delay; canonical metadata is not rewritten, pure offline waits do not latch the UI error, and physical G5/E9 failure testing is unverified. |
+| Connected upload-work or ACK failure | Preserve WAV/metadata and retry sequentially; latch the identity-bound nonterminal UI error until its matching ACK. | Implemented from SHA/file/client/HTTP/ACK work after the Wi-Fi gate. One first connected no-progress timeout uses a 1-second delay; repeated timeouts, other failures, and offline states use 5 seconds. Canonical metadata is not rewritten, pure offline waits do not latch the UI error, and physical G5/E9 failure testing is unverified. |
 | Upload queue full | Preserve closed data for the authoritative lowest-index filesystem scan. | Implemented; the queue is only a wake hint, the overflow counter is incremented, and the overflow event is logged. Run `esp32s3-dev-430086770` emitted three queue-full warnings; the value 2 was an intermediate recorder-error snapshot, not the terminal count. |
 | Finalized segment awaiting ACK/cleanup | Retain its WAV and complete metadata until a matching ACK; then retry acknowledgment-driven cleanup until every artifact and reservation is gone. | **Partial / Unverified (F1).** Source retention and cleanup gating exist. The prior exact-`466c826` primary `esp32s3-dev-273453801` retained, ACKed, and cleaned exact indexes `1..15`, and its secondary did the same for `1..7`, strengthening qualified run-scoped support. Historical failed-run retention remains recorded. Wider reboot, power-loss, and filesystem durability remain unresolved. |
 | Matching ACK | Delete the acknowledged WAV and sidecars to release storage, then release the reservation. | **Implemented (F2).** WAV-first cleanup retries without another POST if any deletion fails; F2 physically passed through prior exact-`466c826` primary cleanup indexes `1..15` and secondary indexes `1..7`. Cleanup-failure retry without reposting remains unexercised. |
 | Reboot with closed segments | Resume from persisted metadata after Wi-Fi returns. | **Partial / Unverified.** Canonical recovery and valid temporary-sidecar promotion exist, but the panic reboot in `esp32s3-dev-225302680` left FATFS reporting zero free space and segment 1 failing full-file SHA. Filesystem-wide power-loss corruption recovery is unresolved. |
-| Power loss with active segment | Recovery is not required for this demo. | The active WAV is outside closed-segment durability, has no finalized metadata, and is never uploaded as-is. |
+| Power loss with active segment | Recovery is not required for this demo. | The active WAV is outside closed-segment durability and is never uploaded as-is. Recovery removes only a proven zero-byte exact-name placeholder with neither sidecar; every nonzero or ambiguous active artifact remains preserved for explicit local recovery. The exact August 10 zero-byte case passed an app-only-flash boot and before/after partition parse. |
 | Storage reserve or PSRAM ring exhausted | Stop capture and show a visible error; never reduce quality, overwrite buffered PCM, or delete older audio. | **Implemented / Unverified (F6).** Run `esp32s3-dev-430086770` gives run-scoped physical support: FATFS reserve exhaustion halted capture visibly and all finalized audio survived through ACK cleanup. It was not clean or gap-free because B5 failed, and broader fault coverage remains unverified. |
 | Stop with pending files | End session recording at the F8 lock boundary; continue discard-only I2S draining and pending uploads; show stopped until the G7 cleanup gate passes. | Recorder boundary/upload continuation and uploading/finalizing/Complete UI progression are implemented. Prior exact-`466c826` primary ACK/cleanup indexes `1..15`, pending zero, final cleanup, and observed Complete `15/0` pass G7 run-scoped. G6 remains Not Established because `Stopped · finalizing` was not visually observed. Exact sample-level F8 admission-boundary proof remains incomplete. |
 
@@ -1474,11 +1622,13 @@ uniqueness across reboots. H2 therefore remains partial until the demo uses a
 reboot-safe unique value.
 
 An unfinished active WAV after sudden power loss is intentionally outside
-recovery scope and may require manual demo reset. A canonical sidecar with no
-WAV, a WAV with no recoverable sidecar, canonical and temporary sidecars
-together, or malformed metadata is ambiguous. The worker preserves and reports
-such combinations rather than guessing, and Start remains blocked for manual
-recovery. Startup mounts wear-levelled FATFS with
+audio recovery scope. The sole automatic local cleanup is an exact-name bare
+WAV whose size is successfully proven to be zero; it contains no persisted PCM
+and is removed without upload. A canonical sidecar with no WAV, a nonzero or
+size-ambiguous WAV with no recoverable sidecar, canonical and temporary
+sidecars together, or malformed metadata is ambiguous. The worker preserves
+and reports such combinations rather than guessing, and Start remains blocked
+for manual recovery. Startup mounts wear-levelled FATFS with
 `format_if_mount_failed = false`; a mount failure preserves the partition,
 halts recording startup, and is surfaced as a visible startup error. The
 current implementation uses one read/write FATFS
@@ -1968,9 +2118,18 @@ The overall demo remains **Partial / Unverified**. The bounded uploader
 snapshot correction physically passed E8 and J5 for the prior exact-`466c826`
 physical checkpoint. The later exact-`0b080e55` checkpoint establishes B5 and
 repeats E8, J5, K4, K5, and K9 successfully under the census-enabled loaded
-topology. Its `94,119 ms` duration does not establish K1, and it does not
-establish K8, the unexercised retry/failure and recovery paths, all A1-J5
-requirements, or overall completion.
+topology. Those short checkpoints do not establish repeatability: the August
+10 exact-current 30-minute default-power-save run failed E8 for `22/182` full
+segments and failed K6 with pending peak 4. The sole-variable `WIFI_PS_NONE`
+comparison also failed E8 and K6, so it was rejected. E8/K6 reliability, K8,
+wider retry/failure and recovery paths, all A1-J5 requirements, and overall
+completion remain open. The subsequent 5-second per-operation no-progress
+timeout and one fast connected retry build successfully and physically retain,
+retry, and drain one body-timeout segment. The clean exact-candidate run
+`esp32s3-dev-261994791` then preserved all exact indexes `1..79` and passed K7,
+but failed E8 for segments 57 through 65 and failed K6 with pending peak 3.
+The safe retry correction is therefore retained without claiming a normal-link
+latency fix.
 
 | Area | Status | Evidence or gap |
 | --- | --- | --- |
@@ -1981,17 +2140,18 @@ requirements, or overall completion.
 | Capture priority / B5 | **Established / Pass for exact `0b080e55`** | The complete census passed with `audio_capture` 7/7 above `lvgl` 6/6, `audio_writer` 5/5, `app_cmd` 4/4, two distinct `swdraw` tasks at 3/3, `seg_upload` 3/3, `defer_net` 3/3, and permitted `wifi_retry` count 0. Startup order and the loaded capture/display/rotation/upload checks passed with zero capture-path failures and terminal gap/overflow counts zero; K4/K5/K9 also passed. The two earlier stopped procedures remain preserved as failed history. |
 | Storage/ring failure / F6 | **Implemented / Unverified** | Source behavior and historical `esp32s3-dev-430086770` storage-exhaustion support remain. F6 was not exercised in the prior exact-`466c826` run, and wider fault coverage remains unverified. |
 | Sequential upload and closed-file isolation | **Implemented; E7 Pass** | In the prior exact-`466c826` checkpoint, one worker delivered and cleaned exact retry-zero FIFO indexes `1..15` and then `1..7`. Lowest-index selection and active-WAV exclusion remain implemented; oversized-file blocking and retry reload still require physical fault testing. |
-| E8 uploader diagnostics and snapshot | **Pass for exact `466c826` and `0b080e55` checkpoints** | The prior primary passed `14/14`; exact `0b080e55` passed `9/9` at `3.156 / 3.495333 / 4.040 s` min/mean/max. Each exact-`0b080e55` full request was 643,116 bytes in 40 writes with exact completed bytes, zero request-body FATFS reread, retry 0, and no failed write. Retry/failure paths remain unexercised. |
+| E8 uploader diagnostics, snapshot, and no-progress timeout | **Fault path verified; normal E8/K6 candidate rejected** | The prior primary passed `14/14` and exact `0b080e55` passed `9/9`, but the August 10 exact-current 30-minute default arm passed only `160/182` and the rejected `WIFI_PS_NONE` arm passed `173/183`. Auxiliary run `esp32s3-dev-994774787` retained and retried a timed-out segment safely. Clean candidate `esp32s3-dev-261994791` then passed only `69/78`: segment 57 ACKed after `27.526 s`, segments 57-65 failed E8, and pending peaked at 3. The run was stopped after `791.926 s` once rejection was irreversible, so the candidate fails rather than establishes the planned 30-minute gate. |
 | Uploader scratch/snapshot allocation | **Physically passed for bounded correction and exact-`0b080e55` regression** | Exact `0b080e55` repeated successful ring, 16,384-byte scratch, 643,116-byte snapshot, and uploader-task creation with a 4,184-byte minimum free stack. No heap threshold, broad memory-safety conclusion, or verified allocation/retry failure behavior is inferred. |
 | Finalized retention / F1 | **Partial / Unverified** | Prior exact-`466c826` primary indexes `1..15` and secondary indexes `1..7` remained through matching ACK and cleanup, strengthening qualified run-scoped support. The prior panic-reboot result still leaves pre-ACK reboot readability and filesystem/power-loss durability incomplete. |
 | ACK-driven deletion / F2 | **Implemented; physically passed** | In the prior exact-`466c826` checkpoint, matching ACK drove exact WAV/sidecar cleanup for primary `1..15` and secondary `1..7`. Cleanup-failure retry without reposting remains statically implemented but physically untested. |
 | Retry metadata and interrupted commit recovery | **Implemented / Unverified** | Canonical metadata is write-once, retries update RAM/headers, and a valid temporary sidecar can be promoted; failure/reboot behavior needs physical proof. |
+| Interrupted empty active-WAV cleanup | **Implemented / physically passed for the exact zero-byte case** | A complete read-only August 10 pre-image parsed to the sole artifact `segment_000005.wav` at zero bytes with no sidecar. App-only flash SHA-256 `588bcac2e60f18a4031ce6fba974d69d1ce21dcd39b4cf70d08326168669b586` emitted one recovery event at `1,609 ms`, made no HTTP attempt for index 5, and a second complete partition image parsed empty. Nonzero, sidecar-bearing, and size-ambiguous negative cases remain source-preserved but physically untested. |
 | Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | Prior exact-`466c826` ordered delivery and cleanup strengthen run-scoped F5 no-loss support. Scanning/recovery and non-formatting mount failure exist, but recovery/fault injection was out of scope and wider power-loss/filesystem durability plus F3 remain unresolved. |
 | Sixty-second outage capacity / F7 | **Partial / Unverified** | The prior exact-`466c826` checkpoint's empty FATFS reported `7,237,632` usable free bytes, passing the `5,210,464`-byte K8 precondition. The 60-second outage/catch-up run is explicitly deferred and was not performed. |
-| Lifecycle and primary acceptance evidence | **Partial / Unverified overall** | The prior exact-`466c826` primary remains the recorded K1-K7/K9 pass. Exact `0b080e55` establishes B5 and repeats E8/J5/K4/K5/K9 but is only 94.119 seconds, so it does not establish K1. K8, retry/failure injection, recovery, and overall completion remain open. |
+| Lifecycle and primary acceptance evidence | **Partial / Unverified overall** | The prior exact-`466c826` primary remains the recorded K1-K7/K9 pass, but both August 10 30-minute power-save arms failed E8/K6 and the later clean 5-second-timeout candidate failed the same gates after 13 minutes. Exact `0b080e55` establishes B5 and repeats short-run K4/K5/K9 evidence. K8, reliable E8/K6 behavior, wider retry/failure behavior, durability, and overall completion remain open. |
 | Minimal receiver | **Implemented** | Route, fail-closed token validation, idempotence, artifacts, summaries, conflict handling, and the injective/path-safe run-directory mapping with exact identity and length checks are receiver-tested. |
 | Start/Stop-only interface | **Implemented** | No Play or local playback path remains. |
-| Wi-Fi status and upload counts | **Implemented / Unverified** | E3 and G4 passed in the prior exact-`466c826` primary; its Recording counts matched structured `7/0`, and Complete reached `15/0`. Count presentation supports G5, but controlled Offline was not exercised and complete G3/G5 requirements remain Not Established/incomplete. |
+| Wi-Fi status and upload counts | **Implemented / Unverified** | E3 and G4 passed in the prior exact-`466c826` primary; its Recording counts matched structured `7/0`, and Complete reached `15/0`. During clean candidate `esp32s3-dev-261994791`, the operator's awakened display showed Recording / Uploaded 37 / Pending 0 in agreement with the structured state and issued no command. Count presentation is strengthened, but controlled Offline and complete G3/G5 behavior remain incomplete. |
 | Upload error status | **Implemented / Unverified** | `Upload error` was observed after Stop and absent after final drain, while exact-identity source behavior remains implemented. Continuous visual persistence through the matching ACK was not observed and the fault matrix was unrun, so E9/G5 remain Not Established. |
 | Post-Stop progression / G6/G7 | **G7 Pass, run-scoped; G6 Not Established** | Prior exact-`466c826` ACK/cleanup events and observed Complete `15/0` pass the cleanup-gated G7 result run-scoped. `Stopped · finalizing` was not observed, so G6 remains Not Established. |
 | Second-session storage safety / G9 | **Pass, run-scoped** | The prior exact-`466c826` secondary `esp32s3-dev-520476772` started after primary Complete with a distinct ID and reset counts, then drained exact indexes `1..7` to Complete `7/0`. No Start-before-Complete attempt or Wi-Fi-lost-after-Complete procedure occurred; index-1-only was an extra missed procedure, not a G9 requirement. |
@@ -1999,7 +2159,7 @@ requirements, or overall completion.
 | Receiver run namespace / H3 | **Implemented** | Canonical lowercase IDs remain compatible; every other accepted exact UTF-8 ID has a disjoint hex directory, with alias/path/case tests. |
 | Completion UI | **Implemented; run-scoped physical pass** | The prior exact-`466c826` primary and secondary observed Complete only after exact ACK and cleanup events. This supports G7/G9 without treating session Complete as A2 demo completion; G6 remains open. |
 | Configuration and secret handling | **Partial** | Receiver token enforcement fails closed and local `sdkconfig` is ignored, but the configured SSID is currently logged. |
-| Display sleep and double-tap wake | **G8/K9 Pass; repeated at exact `0b080e55`** | The prior exact-`466c826` primary passed at counts `7/0`. Exact `0b080e55` repeated one-double-tap wake with no Start/Stop command and visible/structured Recording counts matching at `4/0`. |
+| Display sleep and double-tap wake | **G8/K9 Pass; repeated on the clean candidate** | The prior exact-`466c826` primary passed at counts `7/0`, exact `0b080e55` repeated at `4/0`, and clean candidate `esp32s3-dev-261994791` again woke during Recording with operator-observed `37/0` matching structured counts and no command. |
 | Prior exact-`466c826` K acceptance set | **K1-K7 and K9 Pass; K8 Not Established / deferred** | Primary duration, exact artifacts, duration agreement, K4 listening, upload overlap, bounded backlog, final-partial timing, and sleep/wake/count checks passed. No outage/catch-up test was run. |
 | A1-J5 plus K1-K9 completion gate | **Partial / Unverified** | K8, E9/G5, G6, controlled G3 Offline presentation, durability/recovery, and other normative gaps remain; the demo must not be declared complete. |
 
@@ -2042,9 +2202,9 @@ requirements.
 | E1, E2 | Sections 5, 10 | Implemented STA auto-connect configuration |
 | E3 | Sections 3, 5, 12 | Passed through the prior exact-`466c826` post-flash Connecting/Start-disabled followed by Connected/Ready/Start-enabled evidence |
 | E4, E5, E7 | Sections 4, 5, 8, 9 | The prior exact-`466c826` primary passed E5/E7 with ACKs during continued recording and exact FIFO indexes `1..15`; E4 outage behavior remains unverified and K8 is unrun |
-| E9 | Sections 3, 4, 5, 8, 11 | Exact-identity retry/error source paths remain implemented. The post-label run visually showed `Upload error` after Stop and no error after drain, but persistence through the exact ACK was not continuously observed and the fault matrix was unrun; E9 remains Not Established |
+| E9 | Sections 3, 4, 5, 8, 11 | Exact-identity retry/error source paths and the bounded connected-timeout retry policy are implemented. Exact-candidate auxiliary run `esp32s3-dev-994774787` physically retained, retried, ACKed, and cleaned the same timed-out identity without FIFO overtaking; visual error-latch persistence, repeated/offline policies, and the wider fault matrix remain unverified, so E9 is not fully established |
 | E6 | Sections 2, 6 | Implemented HTTP POST only |
-| E8 | Sections 4, 5, 9, 11, 12 | The prior exact-`466c826` primary passed `14/14`; exact `0b080e55` repeated `9/9` at `3.156 / 3.495333 / 4.040 s` min/mean/max. Every exact-`0b080e55` full request was 643,116 bytes in 40 writes with exact completed bytes, zero request-body FATFS reread, retry 0, and no failed write; induced failures remain unexercised |
+| E8 | Sections 4, 5, 9, 11, 12 | Prior short checkpoints passed `14/14` and `9/9`, but the August 10 exact-current 30-minute default arm passed only `160/182`; its sole-variable `WIFI_PS_NONE` comparison passed `173/183` and was rejected. The timeout retry physically preserves a stalled segment, but clean candidate `esp32s3-dev-261994791` passed only `69/78`; segments 57-65 failed and the maximum was `27.526 s`. The candidate is rejected as an E8/K6 correction, and the stopped-early run does not establish a 30-minute pass |
 | E10 | Sections 2, 10 | Same-LAN HTTP implemented; public use requires HTTPS |
 | F1 | Sections 4, 6, 8, 12 | Partial/unverified; the prior exact-`466c826` primary `1..15` and secondary `1..7` strengthen qualified run-scoped retention-through-ACK/cleanup support, while wider power-loss durability remains incomplete |
 | F2 | Sections 6, 8, 12 | Implemented and physically passed in the prior exact-`466c826` checkpoint through exact ACK-driven cleanup for primary `1..15` and secondary `1..7`; cleanup-failure retry remains physically untested |
@@ -2069,9 +2229,9 @@ requirements.
 | I4 | Sections 6, 10, 11 | Implemented demo-token boundary with fail-closed receiver tests |
 | I5, I6 | Sections 3, 4, 8 | Prior exact-`466c826` physical evidence shows explicit Start, awake Recording, one Stop, and nonempty final-partial delivery; exact F8 sample-admission proof and Offline/local-recording presentation remain incomplete |
 | I7, I8 | Sections 7, 10 | Implemented raw-audio/manual-retention demo boundary |
-| J1, J2, J3, J5 | Sections 1, 5, 9, 13 | J1-J3 remain fixed scope constraints. J5 passes for the prior exact-`466c826` bounded correction and exact-`0b080e55` regression: ring, scratch, snapshot, and uploader-task creation succeeded, E8 passed, and minimum uploader free stack was 4,184 bytes. No heap threshold, broad memory-safety claim, or allocation/retry failure proof is inferred |
+| J1, J2, J3, J5 | Sections 1, 5, 9, 13 | J1-J3 remain fixed scope constraints. The prior bounded memory correction and exact-`0b080e55` regression retain J5 support. The August 10 power-save diagnostic was evidence-driven but explicit `WIFI_PS_NONE` failed E8/K6 and was not adopted. No heap threshold, broad memory-safety claim, or allocation/retry failure proof is inferred |
 | J4 | Sections 5, 9, 11 | Pass with qualification: the exact-`0b080e55` loaded regression repeated target-board capture, display, FATFS rotation, Wi-Fi, sequential snapshot upload, and receiver operation with zero capture-path failures. Wider demo acceptance remains open |
 | K1, K2, K3, K4 | Sections 9, 11 | The prior exact-`466c826` primary remains the recorded K1-K4 pass: `141,180 ms`; exact independent `1..15`; 4 ms duration difference; and operator `No findings` across 14 boundaries. Exact `0b080e55` repeated K4 with `No findings` across boundaries 1→2 through 9→10, but its `94,119 ms` duration does not establish K1 |
-| K5, K6, K7 | Sections 5, 8, 9, 11 | The prior exact-`466c826` primary remains the recorded K5-K7 pass. Exact `0b080e55` repeated K5 when segment 4 ACKed `49,119 ms` before Stop while capture and UI remained Recording; pending peaked at 1 and reached zero `1,970 ms` after Stop, with cleanup complete after `2,242 ms` |
+| K5, K6, K7 | Sections 5, 8, 9, 11 | The prior exact-`466c826` primary remains a recorded K5-K7 pass, and exact `0b080e55` repeated K5. The August 10 default/`WIFI_PS_NONE` arms retained concurrent upload and both passed K7, but their pending peaks of 4 and 3 failed K6. Clean candidate `esp32s3-dev-261994791` likewise retained capture and passed K7 at `2.698 s`, but pending peak 3 failed K6. Reliable current K6 behavior remains open |
 | K8 | Sections 5, 8, 11, 12 | The prior exact-`466c826` usable-space precondition passed at 7,237,632 bytes; the separate 60-second outage/catch-up run is explicitly deferred, unrun, and unverified |
-| K9 | Sections 3, 9, 11, 12 | Passed in the prior exact-`466c826` primary and repeated at exact `0b080e55`: one double-tap woke the sleeping Recording display without a Start/Stop command, and visible `4/0` matched structured uploaded/pending counts |
+| K9 | Sections 3, 9, 11, 12 | Passed in the prior exact-`466c826` primary, repeated at exact `0b080e55`, and repeated again in clean candidate `esp32s3-dev-261994791`: one double-tap woke the sleeping Recording display without a Start/Stop command, and the operator-observed `37/0` matched structured uploaded/pending counts |

@@ -42,9 +42,11 @@ _Static_assert(SEGMENT_LONGEST_FILENAME_LEN <= CONFIG_FATFS_MAX_LFN,
 #define SEGMENT_UPLOAD_QUEUE_LEN 8
 #define SEGMENT_UPLOAD_TASK_STACK_SIZE 8192
 #define SEGMENT_UPLOAD_TASK_PRIORITY 3
-#define SEGMENT_UPLOAD_RETRY_DELAY_MS 5000
+#define SEGMENT_UPLOAD_STANDARD_RETRY_DELAY_MS 5000
+#define SEGMENT_UPLOAD_CONNECTED_TIMEOUT_RETRY_DELAY_MS 1000
 #define SEGMENT_UPLOAD_WIFI_WAIT_MS 15000
-#define SEGMENT_UPLOAD_HTTP_TIMEOUT_MS 30000
+/* ESP-IDF applies this per connect/poll/read/write operation, not per POST. */
+#define SEGMENT_UPLOAD_HTTP_TIMEOUT_MS 5000
 #define SEGMENT_UPLOAD_IO_BUFFER_BYTES (16 * 1024)
 #define SEGMENT_UPLOAD_SOCKET_WRITE_OVER_1S_US 1000000ULL
 #define SEGMENT_ACK_MAX_BYTES 2048
@@ -84,6 +86,9 @@ _Static_assert(SEGMENT_UPLOAD_SNAPSHOT_BYTES <= (uint64_t)SIZE_MAX,
 _Static_assert(SEGMENT_UPLOAD_SNAPSHOT_BYTES <= (uint64_t)INT_MAX,
                "Uploader snapshot exceeds HTTP content-length int");
 #define SEGMENT_STORAGE_RESERVE_BYTES (64 * 1024)
+_Static_assert(SEGMENT_UPLOAD_CONNECTED_TIMEOUT_RETRY_DELAY_MS <
+                   SEGMENT_UPLOAD_STANDARD_RETRY_DELAY_MS,
+               "Connected timeout retry must be faster than the standard retry");
 
 typedef struct {
     FILE *fp;
@@ -1131,10 +1136,158 @@ static esp_err_t load_pending_segment(uint32_t segment_index, upload_segment_t *
     }
 
     ESP_LOGE(TAG,
-             "Preserving finalized WAV without recoverable metadata path=%s segment_index=%" PRIu32,
+             "Preserving nonempty or size-ambiguous WAV without recoverable metadata path=%s segment_index=%" PRIu32,
              wav_path,
              segment_index);
     return ESP_FAIL;
+}
+
+/* Called during recorder initialization, before recording or uploading can start. */
+static esp_err_t cleanup_interrupted_empty_active_wavs(void)
+{
+    storage_lock();
+    segment_lock();
+    bool lifecycle_idle = !recorder_active &&
+                          !accepting &&
+                          active_segment.fp == NULL;
+    segment_unlock();
+    if (!lifecycle_idle ||
+        active_storage_path[0] != '\0' ||
+        upload_storage_path[0] != '\0')
+    {
+        storage_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    while (1)
+    {
+        DIR *dir = opendir(SEGMENT_STORAGE_ROOT);
+        if (dir == NULL)
+        {
+            storage_unlock();
+            return ESP_FAIL;
+        }
+
+        bool found = false;
+        uint32_t found_index = 0;
+        char found_path[SEGMENT_PATH_LEN] = {0};
+        int scan_errno = 0;
+        while (1)
+        {
+            errno = 0;
+            struct dirent *entry = readdir(dir);
+            if (entry == NULL)
+            {
+                scan_errno = errno;
+                break;
+            }
+
+            uint32_t segment_index = 0;
+            if (!parse_segment_wav_name(entry->d_name, &segment_index))
+            {
+                continue;
+            }
+
+            char wav_path[SEGMENT_PATH_LEN];
+            char meta_path[SEGMENT_PATH_LEN];
+            char tmp_path[SEGMENT_PATH_LEN];
+            segment_wav_path(wav_path, sizeof(wav_path), segment_index);
+            segment_meta_path_for_index(meta_path, sizeof(meta_path), segment_index);
+            segment_tmp_meta_path_for_index(tmp_path, sizeof(tmp_path), segment_index);
+
+            bool meta_exists = false;
+            bool tmp_exists = false;
+            if (path_presence(meta_path, &meta_exists) != ESP_OK ||
+                path_presence(tmp_path, &tmp_exists) != ESP_OK)
+            {
+                ESP_LOGE(TAG,
+                         "Preserving size-ambiguous interrupted WAV after sidecar inspection failure path=%s segment_index=%" PRIu32,
+                         wav_path,
+                         segment_index);
+                continue;
+            }
+            if (meta_exists || tmp_exists)
+            {
+                continue;
+            }
+
+            struct stat wav_stat;
+            if (stat(wav_path, &wav_stat) != 0)
+            {
+                ESP_LOGE(TAG,
+                         "Preserving size-ambiguous interrupted WAV after stat failure path=%s segment_index=%" PRIu32,
+                         wav_path,
+                         segment_index);
+                continue;
+            }
+            if (!S_ISREG(wav_stat.st_mode))
+            {
+                ESP_LOGE(TAG,
+                         "Preserving non-regular exact-name interrupted artifact path=%s segment_index=%" PRIu32,
+                         wav_path,
+                         segment_index);
+                continue;
+            }
+            if (wav_stat.st_size != 0)
+            {
+                continue;
+            }
+
+            found = true;
+            found_index = segment_index;
+            snprintf(found_path, sizeof(found_path), "%s", wav_path);
+            break;
+        }
+
+        closedir(dir);
+        if (scan_errno != 0)
+        {
+            storage_unlock();
+            return ESP_FAIL;
+        }
+        if (!found)
+        {
+            storage_unlock();
+            return ESP_OK;
+        }
+
+        char meta_path[SEGMENT_PATH_LEN];
+        char tmp_path[SEGMENT_PATH_LEN];
+        segment_meta_path_for_index(meta_path, sizeof(meta_path), found_index);
+        segment_tmp_meta_path_for_index(tmp_path, sizeof(tmp_path), found_index);
+        bool meta_exists = false;
+        bool tmp_exists = false;
+        struct stat revalidated_stat;
+        if (path_presence(meta_path, &meta_exists) != ESP_OK ||
+            path_presence(tmp_path, &tmp_exists) != ESP_OK ||
+            meta_exists ||
+            tmp_exists ||
+            stat(found_path, &revalidated_stat) != 0 ||
+            !S_ISREG(revalidated_stat.st_mode) ||
+            revalidated_stat.st_size != 0)
+        {
+            ESP_LOGE(TAG,
+                     "Preserving interrupted WAV after zero-byte cleanup revalidation failed path=%s segment_index=%" PRIu32,
+                     found_path,
+                     found_index);
+            storage_unlock();
+            return ESP_OK;
+        }
+        if (remove(found_path) != 0)
+        {
+            ESP_LOGE(TAG,
+                     "Failed to remove interrupted empty active WAV path=%s segment_index=%" PRIu32,
+                     found_path,
+                     found_index);
+            storage_unlock();
+            return ESP_FAIL;
+        }
+        ESP_LOGW(TAG,
+                 "recovery_event=interrupted_zero_data_placeholder_removed event_monotonic_ms=%" PRIu64 " path=%s segment_index=%" PRIu32,
+                 recorder_monotonic_ms(),
+                 found_path,
+                 found_index);
+    }
 }
 
 static esp_err_t inspect_segment_namespace_locked(bool log_blocker, bool *clear)
@@ -1876,16 +2029,25 @@ static void refresh_segment_counters(upload_segment_t *segment)
     segment_unlock();
 }
 
-static bool ack_matches_upload(const char *body, const upload_segment_t *segment, const char *sha256_hex)
+static bool ack_matches_upload(const char *body,
+                               size_t body_len,
+                               const upload_segment_t *segment,
+                               const char *sha256_hex)
 {
-    if (body == NULL || segment == NULL || sha256_hex == NULL)
+    if (body == NULL || body_len == 0 || segment == NULL || sha256_hex == NULL ||
+        memchr(body, '\0', body_len) != NULL)
     {
         return false;
     }
 
-    cJSON *root = cJSON_Parse(body);
-    if (root == NULL)
+    const char *parse_end = NULL;
+    cJSON *root = cJSON_ParseWithLengthOpts(body,
+                                            body_len + 1,
+                                            &parse_end,
+                                            true);
+    if (root == NULL || parse_end != body + body_len)
     {
+        cJSON_Delete(root);
         return false;
     }
 
@@ -1893,12 +2055,22 @@ static bool ack_matches_upload(const char *body, const upload_segment_t *segment
     cJSON *run_id = cJSON_GetObjectItemCaseSensitive(root, "run_id");
     cJSON *segment_index = cJSON_GetObjectItemCaseSensitive(root, "segment_index");
     cJSON *sha256 = cJSON_GetObjectItemCaseSensitive(root, "sha256");
+    bool segment_index_matches = false;
+    if (cJSON_IsNumber(segment_index))
+    {
+        double value = segment_index->valuedouble;
+        if (value >= 1.0 && value <= (double)UINT32_MAX)
+        {
+            uint32_t integral_value = (uint32_t)value;
+            segment_index_matches = (double)integral_value == value &&
+                                    integral_value == segment->segment_index;
+        }
+    }
     bool matches = cJSON_IsString(type) &&
                    strcmp(type->valuestring, "SEGMENT_ACK") == 0 &&
                    cJSON_IsString(run_id) &&
                    strcmp(run_id->valuestring, segment->run_id) == 0 &&
-                   cJSON_IsNumber(segment_index) &&
-                   (uint32_t)segment_index->valuedouble == segment->segment_index &&
+                   segment_index_matches &&
                    cJSON_IsString(sha256) &&
                    strcmp(sha256->valuestring, sha256_hex) == 0;
 
@@ -1909,18 +2081,20 @@ static bool ack_matches_upload(const char *body, const upload_segment_t *segment
 static esp_err_t upload_segment_file(upload_segment_t *segment,
                                      uploader_attempt_timing_t *timing,
                                      const uploader_task_context_t *context,
-                                     bool *upload_attempt_started)
+                                     bool *upload_attempt_started,
+                                     bool *transport_timeout_detected)
 {
     if (segment == NULL || timing == NULL || context == NULL ||
         context->scratch == NULL || context->snapshot == NULL ||
         SEGMENT_UPLOAD_IO_BUFFER_BYTES < SEGMENT_ACK_MAX_BYTES ||
-        upload_attempt_started == NULL)
+        upload_attempt_started == NULL || transport_timeout_detected == NULL)
     {
         return ESP_ERR_INVALID_ARG;
     }
     uint8_t *scratch = context->scratch;
     uint8_t *snapshot = context->snapshot;
     *upload_attempt_started = false;
+    *transport_timeout_detected = false;
     if (!audio_segment_recorder_upload_enabled())
     {
         return ESP_ERR_INVALID_STATE;
@@ -2013,7 +2187,20 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
             {
                 timing->socket_write_failed_call_ordinal =
                     timing->socket_write_call_count;
-                ret = ESP_FAIL;
+                bool write_timed_out =
+                    written == 0 ||
+                    (written < 0 &&
+                     (write_errno == EAGAIN || write_errno == EWOULDBLOCK ||
+                      write_errno == ETIMEDOUT));
+                if (write_timed_out)
+                {
+                    *transport_timeout_detected = true;
+                    ret = ESP_ERR_TIMEOUT;
+                }
+                else
+                {
+                    ret = ESP_FAIL;
+                }
                 break;
             }
             timing->socket_write_completed_bytes += body_len;
@@ -2024,41 +2211,89 @@ static esp_err_t upload_segment_file(upload_segment_t *segment,
         if (ret == ESP_OK)
         {
             timing_start_us = esp_timer_get_time();
-            int content_length = esp_http_client_fetch_headers(client);
-            (void)content_length;
-            int status = esp_http_client_get_status_code(client);
-            if (status < 200 || status >= 300)
+            int64_t content_length = esp_http_client_fetch_headers(client);
+            if (content_length == -ESP_ERR_HTTP_EAGAIN)
             {
                 ESP_LOGW(TAG,
-                         "Segment upload rejected status=%d run_id=%s segment_index=%" PRIu32,
-                         status,
+                         "Segment upload response headers timed out run_id=%s segment_index=%" PRIu32,
+                         segment->run_id,
+                         segment->segment_index);
+                *transport_timeout_detected = true;
+                ret = ESP_ERR_TIMEOUT;
+            }
+            else if (content_length < 0)
+            {
+                ESP_LOGW(TAG,
+                         "Segment upload response headers failed run_id=%s segment_index=%" PRIu32,
                          segment->run_id,
                          segment->segment_index);
                 ret = ESP_FAIL;
             }
             else
             {
-                int response_len = esp_http_client_read_response(client,
-                                                                 (char *)scratch,
-                                                                 SEGMENT_ACK_MAX_BYTES - 1);
-                if (response_len <= 0)
+                int status = esp_http_client_get_status_code(client);
+                if (status < 200 || status >= 300)
                 {
                     ESP_LOGW(TAG,
-                             "Segment upload returned no SEGMENT_ACK body run_id=%s segment_index=%" PRIu32,
+                             "Segment upload rejected status=%d run_id=%s segment_index=%" PRIu32,
+                             status,
+                             segment->run_id,
+                             segment->segment_index);
+                    ret = ESP_FAIL;
+                }
+                else if (content_length > SEGMENT_ACK_MAX_BYTES - 1)
+                {
+                    ESP_LOGW(TAG,
+                             "Segment upload SEGMENT_ACK body too large length=%" PRId64 " run_id=%s segment_index=%" PRIu32,
+                             content_length,
                              segment->run_id,
                              segment->segment_index);
                     ret = ESP_FAIL;
                 }
                 else
                 {
-                    scratch[response_len] = '\0';
-                    if (!ack_matches_upload((const char *)scratch, segment, sha256_hex))
+                    int response_len = esp_http_client_read(client,
+                                                            (char *)scratch,
+                                                            SEGMENT_ACK_MAX_BYTES - 1);
+                    if (response_len == -ESP_ERR_HTTP_EAGAIN)
                     {
                         ESP_LOGW(TAG,
-                                 "Segment upload ACK mismatch run_id=%s segment_index=%" PRIu32,
+                                 "Segment upload ACK body timed out run_id=%s segment_index=%" PRIu32,
+                                 segment->run_id,
+                                 segment->segment_index);
+                        *transport_timeout_detected = true;
+                        ret = ESP_ERR_TIMEOUT;
+                    }
+                    else if (response_len <= 0)
+                    {
+                        ESP_LOGW(TAG,
+                                 "Segment upload returned no SEGMENT_ACK body run_id=%s segment_index=%" PRIu32,
                                  segment->run_id,
                                  segment->segment_index);
                         ret = ESP_FAIL;
+                    }
+                    else
+                    {
+                        scratch[response_len] = '\0';
+                        if (!esp_http_client_is_complete_data_received(client))
+                        {
+                            ESP_LOGW(TAG,
+                                     "Segment upload returned an incomplete SEGMENT_ACK body run_id=%s segment_index=%" PRIu32,
+                                     segment->run_id,
+                                     segment->segment_index);
+                            ret = ESP_FAIL;
+                        }
+                        else if (!ack_matches_upload((const char *)scratch,
+                                                     (size_t)response_len,
+                                                     segment,
+                                                     sha256_hex))
+                        {
+                            ESP_LOGW(TAG,
+                                     "Segment upload ACK mismatch run_id=%s segment_index=%" PRIu32,
+                                     segment->run_id,
+                                     segment->segment_index);
+                            ret = ESP_FAIL;
+                        }
                     }
                 }
             }
@@ -2284,6 +2519,7 @@ static void upload_segment_until_acked(upload_segment_t *segment,
     bool filesystem_scan_performed = true;
     uint64_t filesystem_scan_us = initial_filesystem_scan_us;
     uint32_t retry_number = 0;
+    bool connected_timeout_fast_retry_used = false;
     while (1)
     {
         uploader_attempt_timing_t timing = {
@@ -2315,10 +2551,12 @@ static void upload_segment_until_acked(upload_segment_t *segment,
         publish_upload_target(segment);
 
         bool upload_attempt_started = false;
+        bool transport_timeout_detected = false;
         esp_err_t ret = upload_segment_file(segment,
                                             &timing,
                                             context,
-                                            &upload_attempt_started);
+                                            &upload_attempt_started,
+                                            &transport_timeout_detected);
         if (ret == ESP_OK)
         {
             bool same_run = false;
@@ -2371,7 +2609,7 @@ static void upload_segment_until_acked(upload_segment_t *segment,
                          "ACKed segment cleanup will retry without another POST run_id=%s segment_index=%" PRIu32,
                          segment->run_id,
                          segment->segment_index);
-                vTaskDelay(pdMS_TO_TICKS(SEGMENT_UPLOAD_RETRY_DELAY_MS));
+                vTaskDelay(pdMS_TO_TICKS(SEGMENT_UPLOAD_STANDARD_RETRY_DELAY_MS));
             }
             sample_uploader_stack_min(&timing);
             timing.total_attempt_us =
@@ -2390,6 +2628,23 @@ static void upload_segment_until_acked(upload_segment_t *segment,
             timing.filesystem_scan_us + recorder_elapsed_us(attempt_start_us);
         emit_uploader_timing(segment, &timing, retry_number, ret);
 
+        /* Bound the fast path to one connected timeout for this selected segment. */
+        bool connected_timeout = upload_attempt_started &&
+                                 transport_timeout_detected &&
+                                 ret == ESP_ERR_TIMEOUT &&
+                                 wifi_manager_is_connected();
+        bool use_fast_retry = connected_timeout && !connected_timeout_fast_retry_used;
+        uint32_t retry_delay_ms = use_fast_retry
+                                      ? SEGMENT_UPLOAD_CONNECTED_TIMEOUT_RETRY_DELAY_MS
+                                      : SEGMENT_UPLOAD_STANDARD_RETRY_DELAY_MS;
+        const char *retry_policy = use_fast_retry
+                                       ? "connected_timeout_fast"
+                                       : "standard";
+        if (use_fast_retry)
+        {
+            connected_timeout_fast_retry_used = true;
+        }
+
         segment_lock();
         recorder_stats.upload_retry_count++;
         recorder_stats.upload_failure_count++;
@@ -2405,14 +2660,16 @@ static void upload_segment_until_acked(upload_segment_t *segment,
         }
         segment_unlock();
         ESP_LOGW(TAG,
-                 "Segment upload failed; will retry run_id=%s segment_index=%" PRIu32 " error=%s",
+                 "Segment upload failed; will retry run_id=%s segment_index=%" PRIu32 " error=%s retry_delay_ms=%" PRIu32 " retry_policy=%s",
                  segment->run_id,
                  segment->segment_index,
-                 esp_err_to_name(ret));
+                 esp_err_to_name(ret),
+                 retry_delay_ms,
+                 retry_policy);
         filesystem_scan_performed = false;
         filesystem_scan_us = 0;
         retry_number++;
-        vTaskDelay(pdMS_TO_TICKS(SEGMENT_UPLOAD_RETRY_DELAY_MS));
+        vTaskDelay(pdMS_TO_TICKS(retry_delay_ms));
     }
 }
 
@@ -2560,6 +2817,11 @@ esp_err_t audio_segment_recorder_init(void)
     }
 
     ret = ensure_segment_storage();
+    if (ret != ESP_OK)
+    {
+        return ret;
+    }
+    ret = cleanup_interrupted_empty_active_wavs();
     if (ret != ESP_OK)
     {
         return ret;

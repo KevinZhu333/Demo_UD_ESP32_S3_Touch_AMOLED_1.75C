@@ -292,6 +292,147 @@ At the current format, the device creates approximately **640 KB every 10 second
 | J4 | We test microphone capture, Wi‑Fi, and concurrent uploading on the physical board—not only with unit tests. | Yes |
 | J5 | We do not optimize memory or power unless measurements show they prevent the core loop from working. | Yes |
 
+#### Approved J5 Wi-Fi power-save experiment
+
+The August 7 exact-current measurements show repeated E8/K6/K7-impacting
+upload stalls while the station remains associated. On August 10, the operator
+approved one controlled, sole-variable A/B between ESP-IDF's default
+`WIFI_PS_MIN_MODEM` and explicit `WIFI_PS_NONE`. Both arms use USB power and
+hold the board, access point, receiver, endpoint, placement, and target duration
+fixed. This approval does not authorize an IP, SSID, access-point, router, or
+host-network configuration change or a storage erase. `WIFI_PS_NONE` remains
+experimental and is not adopted unless the physical comparison supports it.
+
+#### August 10 experiment outcome — `WIFI_PS_NONE` not adopted
+
+The matched USB-powered comparison did not meet that adoption condition. The
+default `WIFI_PS_MIN_MODEM` arm passed E8 for `160/182` full segments and
+peaked at four pending segments; the explicit `WIFI_PS_NONE` arm improved those
+figures to `173/183` and three, but still failed E8 ten times and still failed
+K6. Its worst finalize-to-ACK interval was `27.012 s`, including a synchronous
+socket write lasting `22.294 s`, while the station remained associated and the
+receiver remained available. Both arms preserved every ordered artifact and
+ended with zero retry, local-gap, and storage-overflow counters.
+
+One sequential arm per mode cannot establish that power save caused even the
+partial tail improvement, and the candidate did not remove the original
+unbounded slow-success behavior. The experiment is complete; explicit
+`WIFI_PS_NONE` is rejected as the demo's Wi-Fi correction, and the firmware
+returns to ESP-IDF's default power-save behavior. The partial result may inform
+future diagnostics but is not accepted behavior or proof that E8/K6 pass.
+
+#### Approved bounded transport no-progress retry correction
+
+The same August 10 runs show why the existing retry never helps the observed
+failure: a single synchronous HTTP body write can occupy the only uploader for
+`22-32 s`, yet the request eventually returns `ESP_OK`. On August 10, the
+operator approved the next E8/E9 step: reduce the ESP-IDF HTTP network-operation
+timeout from 30 seconds to 5 seconds. This is a bound on one connect,
+transport-poll, read, or write operation that makes no progress; it is not a
+five-second deadline for the whole POST, because partial progress may allow a
+request to continue longer.
+
+The first detected transport no-progress timeout for a selected segment gets a
+one-second retry delay when Wi-Fi still reports Connected. A repeated timeout,
+a different failure, or an offline state keeps the existing five-second delay.
+Every retry closes the failed client, revalidates and reloads the same durable
+lowest-index WAV, preserves its run/index/checksum identity and metadata, and
+cannot delete it without a matching acknowledgment. Retry/failure counters and
+the identity-bound `Upload error` latch advance exactly as for existing
+failures. This step does not adopt `WIFI_PS_NONE`, change network settings, add
+a second uploader, or claim E8/K6 success before physical evidence.
+
+#### August 10 bounded-retry fault outcome — recovery verified, latency not fixed
+
+The exact candidate's controlled receiver-pause run
+`esp32s3-dev-994774787` physically exercised the new connected-timeout path.
+Segment 11's first attempt sent `147,456/643,116` bytes, returned
+`ESP_ERR_TIMEOUT`, selected the `1,000 ms` retry policy, and retried the same
+run/index about `1,004 ms` later. Segments 12 and 13 remained behind it. The
+retry ACKed and cleaned segment 11 exactly once; all 20 ordered receiver WAVs
+and checksums passed, audio/session duration differed by `54 ms`, capture gaps
+and storage overflows remained zero, and the final partial reached pending zero
+`14.289 s` after Stop.
+
+This is recovery and retention evidence, not proof that the upload tail is
+fixed. Public `esp_http_client_write()` calls still lasted `8.231-10.285 s`
+because ESP-IDF may repeat partial transport writes inside one call. After the
+receiver recovered, segment 15 still took `25.137 s` while 102 consecutive
+host-to-receiver probes returned HTTP 200. The candidate therefore remains
+provisional pending a clean 30-minute normal-Wi-Fi E8/K6 run, and it must not be
+presented as a strict five-second write or whole-request deadline.
+
+#### August 10 normal-Wi-Fi candidate outcome — E8/K6 correction rejected
+
+The exact candidate then ran on ordinary, non-impaired Wi-Fi as
+`esp32s3-dev-261994791`. The run began at Ready / Connected / Uploaded 0 /
+Pending 0 and recorded for `791.926 s` before the operator stopped early after
+the acceptance result was already irreversible. It produced 78 full
+10.048-second segments and one nonempty 8.192-second final partial. Exact
+indexes `1..79`, every WAV/header/metadata checksum, and the ordered PCM
+concatenation passed; device and receiver durations differed by `10 ms`.
+
+The retry protected the audio but did not bound the latency. Segment 57's
+first attempt returned `ESP_ERR_TIMEOUT` after a `10.602 s` zero-byte public
+socket-write call. The approved one-second connected-timeout policy retried
+the same identity, but that successful retry itself contained a `10.435 s`
+public write. Segment 57 therefore ACKed `27.526 s` after finalization. Exact
+segments 57 through 65 exceeded E8, so only `69/78` full segments passed; the
+backlog peaked at three pending segments and failed K6. The station did not
+disconnect, capture/writer/finalization errors were absent, gap and overflow
+counters remained zero, and all 795 in-run host probes returned HTTP 200.
+
+The terminal behavior remained safe. Pending was zero before Stop, the final
+partial ACKed `2.698 s` after the Stop boundary and cleaned once at `2.991 s`,
+and every artifact reached the receiver in order. K7 therefore passed while
+E8 and K6 failed. Receiver `proof_pass=true` describes artifact integrity only
+and must not be cited as a clean-network or Wi-Fi-latency pass. Because the
+candidate had already failed, stopping at 13 minutes was sufficient to reject
+it but does not establish the planned 30-minute soak.
+
+The five-second build remains the safe fallback for the Thursday
+demonstration because it adds verified same-identity retention and recovery;
+it is not accepted as the E8/K6 correction and must not be described as fixing
+Wi-Fi. A two-second timeout would be a new, disposable experiment rather than
+an accepted change: the current specification still requires five seconds,
+and the successful 10.435-second retry shows that a smaller value may instead
+cause a second timeout and the slower standard delay. Any such experiment
+requires a new idea/spec/design decision before implementation. A strict
+aggregate transport deadline requires substantially wider transport work and
+is deferred beyond the presentation rather than rushed into this proof.
+
+#### Approved zero-byte interrupted-active-WAV cleanup
+
+During the attempted clean normal-Wi-Fi rerun, reopening the native USB serial
+device reset the board while a recording was active. After reboot, four fully
+finalized segments recovered and uploaded, but the next active filename remained
+without either metadata form and blocked Start as `Stopped · finalizing`. A
+read-only copy of the complete storage partition was taken before any cleanup.
+ESP-IDF's wear-levelling-aware FAT parser found that the sole remaining artifact,
+`segment_000005.wav`, was exactly zero bytes and had no canonical or temporary
+sidecar. The four prior WAV and sidecar allocations account exactly for all
+allocated storage, independently confirming that the fifth entry contains no
+persisted PCM.
+
+On August 10, the operator approved one narrow F4 recovery rule: when the
+recovery scanner finds an exact segment WAV name with neither metadata form, it
+may remove that WAV only if `stat()` succeeds and its size is exactly zero. A
+zero-byte entry is an interrupted active placeholder, not a finalized segment,
+and its removal does not count as acknowledgment-driven cleanup. Any nonzero
+bare WAV, failed or ambiguous size check, metadata-bearing artifact, or other
+ambiguous combination remains preserved and continues to block Start. This
+decision does not relax F1, F3, or F5 and does not authorize formatting or
+erasing the storage partition.
+
+The exact implementation then passed the approved recovery case. An app-only
+flash boot emitted one `interrupted_zero_data_placeholder_removed` recovery
+event for index 5, made no HTTP attempt for it, and did not repeat the prior
+structural warning. A second complete read-only storage snapshot parsed as an
+empty filesystem. The pre-cleanup partition image remains preserved, so this
+run establishes only correct cleanup of a proven zero-byte/no-sidecar active
+placeholder; nonzero and otherwise ambiguous recovery cases remain preserved
+by source behavior and are not physically established.
+
 ### K. Acceptance conditions
 
 The K-series contains measurable end-to-end demo checks; it does not replace
