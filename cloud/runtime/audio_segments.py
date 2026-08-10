@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+from struct import Struct
 from tempfile import NamedTemporaryFile
 from time import time
 import wave
@@ -13,6 +14,8 @@ import wave
 
 CANONICAL_RUN_ID_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,94}")
 MAX_RUN_ID_UTF8_BYTES = 95
+CANONICAL_PCM_WAV_HEADER = Struct("<4sI4s4sIHHIIHH4sI")
+PCM_AUDIO_FORMAT = 1
 
 
 class AudioSegmentError(ValueError):
@@ -93,16 +96,69 @@ def validate_wav_segment(body: bytes, metadata: SegmentMetadata) -> dict[str, ob
     if actual_sha != metadata.content_sha256.lower():
         raise AudioSegmentError("audio segment checksum mismatch")
 
+    if len(body) < CANONICAL_PCM_WAV_HEADER.size:
+        raise AudioSegmentError("invalid WAV segment: incomplete canonical PCM header")
+
+    (
+        riff_id,
+        riff_size,
+        wave_id,
+        fmt_id,
+        fmt_size,
+        audio_format,
+        header_channels,
+        header_sample_rate,
+        byte_rate,
+        block_align,
+        header_bits_per_sample,
+        data_id,
+        data_size,
+    ) = CANONICAL_PCM_WAV_HEADER.unpack_from(body)
+
+    if (riff_id, wave_id, fmt_id, data_id) != (b"RIFF", b"WAVE", b"fmt ", b"data"):
+        raise AudioSegmentError("invalid WAV segment: unsupported canonical PCM layout")
+    if fmt_size != 16 or audio_format != PCM_AUDIO_FORMAT:
+        raise AudioSegmentError("invalid WAV segment: unsupported PCM format declaration")
+    if riff_size != len(body) - 8 or data_size != len(body) - CANONICAL_PCM_WAV_HEADER.size:
+        raise AudioSegmentError("invalid WAV segment: declared sizes do not match request body")
+    if header_channels <= 0 or header_sample_rate <= 0:
+        raise AudioSegmentError("invalid WAV segment: invalid PCM channel or sample rate")
+    if header_bits_per_sample <= 0 or header_bits_per_sample % 8 != 0:
+        raise AudioSegmentError("invalid WAV segment: invalid PCM bit depth")
+
+    header_sample_width = header_bits_per_sample // 8
+    expected_block_align = header_channels * header_sample_width
+    if block_align != expected_block_align:
+        raise AudioSegmentError("invalid WAV segment: inconsistent PCM block alignment")
+    if byte_rate != header_sample_rate * expected_block_align:
+        raise AudioSegmentError("invalid WAV segment: inconsistent PCM byte rate")
+    if data_size <= 0 or data_size % expected_block_align != 0:
+        raise AudioSegmentError("invalid WAV segment: incomplete PCM frame payload")
+
     try:
         with wave.open(_BytesReader(body), "rb") as wav_file:
             channels = wav_file.getnchannels()
             sample_rate = wav_file.getframerate()
             sample_width = wav_file.getsampwidth()
             frame_count = wav_file.getnframes()
-    except wave.Error as exc:
+            compression_type = wav_file.getcomptype()
+            pcm_payload = wav_file.readframes(frame_count)
+    except (EOFError, wave.Error) as exc:
         raise AudioSegmentError(f"invalid WAV segment: {exc}") from exc
 
     bits_per_sample = sample_width * 8
+    expected_payload_size = frame_count * channels * sample_width
+    if compression_type != "NONE":
+        raise AudioSegmentError("invalid WAV segment: compressed WAV is unsupported")
+    if (
+        channels != header_channels
+        or sample_rate != header_sample_rate
+        or bits_per_sample != header_bits_per_sample
+        or frame_count != data_size // expected_block_align
+    ):
+        raise AudioSegmentError("invalid WAV segment: parsed PCM format is inconsistent")
+    if len(pcm_payload) != expected_payload_size or expected_payload_size != data_size:
+        raise AudioSegmentError("invalid WAV segment: PCM payload is incomplete")
     if channels != metadata.channels:
         raise AudioSegmentError("WAV channel count does not match segment metadata")
     if sample_rate != metadata.sample_rate:

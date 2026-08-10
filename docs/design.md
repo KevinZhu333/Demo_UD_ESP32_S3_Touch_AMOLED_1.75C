@@ -1458,8 +1458,23 @@ The receiver accepts the request only after it verifies:
 - a nonempty run ID whose UTF-8 encoding is at most 95 bytes;
 - a positive segment index and non-negative supplied counters;
 - SHA-256 equality;
-- a readable, non-empty PCM WAV; and
+- the current device's canonical 44-byte PCM WAV header, with exact
+  RIFF/data/request-body length agreement and internally consistent PCM byte
+  rate, block alignment, and frame alignment;
+- a complete, readable, non-empty frame payload whose byte count equals both
+  the data declaration and `frame_count * channels * sample_width`; and
 - equality between WAV and header sample rate, channel count, and bit depth.
+
+Checksum equality covers only the bytes that arrived; it cannot establish that
+the request contains every byte declared by its WAV header. The H4 correction
+therefore validates the canonical header before artifact creation, reads the
+declared frames to detect an unexpected end of file, and rejects trailing or
+inconsistently declared data. The prior getter-only `wave` validation trusted
+the declared frame count and could acknowledge a checksum-matching truncated
+request. This correction is approved in `idea.md` and `spec.md`; implementation
+is complete on the isolated receiver-fix branch, and the full receiver gate
+passes 39 tests. This is receiver software evidence only; it does not change
+the frozen physical-demo build or establish any board/Wi-Fi acceptance gate.
 
 Device requests always send a non-negative start offset because the firmware
 stores it as `uint64_t`. The receiver currently parses that header as a Python
@@ -1534,8 +1549,12 @@ Legacy directories created by the earlier lossy mapping are left untouched;
 new acceptance runs use a clean receiver root. No migration layer is added
 within the I8 manual-retention scope. Receiver tests cover canonical
 compatibility, alias separation, `.`/`..` containment, case-distinct IDs,
-exact metadata identity, and empty/overlength rejection. This receiver-side
-namespace fix does not resolve the firmware's reboot-unsafe H2 run identity.
+exact metadata identity, and empty/overlength rejection. The H4 correction
+additionally covers checksum-matching truncated payloads, including the exact
+half-body reproducer, contradictory RIFF/data/body lengths, inconsistent PCM
+layout fields, and valid-upload regression. Every tested rejected request
+leaves the receiver root empty. This receiver-side validation does not resolve
+the firmware's reboot-unsafe H2 run identity.
 
 The receiver does not concatenate, play, transcribe, analyze, retain by policy,
 or expose a dashboard. Manual inspection and deletion are sufficient for this
@@ -2024,7 +2043,7 @@ must be removed or redacted before I3 is complete.
 | Scope | Gate | What it establishes |
 | --- | --- | --- |
 | Documentation | Relative links/Markdown inspection and `git diff --check` | Document integrity only. |
-| Receiver | `python -m pytest -q cloud/tests` | Valid upload, ACK, artifacts, idempotence, gaps, counters, validation/token rejection without artifacts, different-checksum 409 diagnostics, and injective/path-safe run-ID mapping with exact identity preservation and length rejection. |
+| Receiver | `python -m pytest -q cloud/tests` | Valid upload, ACK, artifacts, idempotence, gaps, counters, canonical WAV completeness/consistency rejection without artifacts, validation/token rejection without artifacts, different-checksum 409 diagnostics, and injective/path-safe run-ID mapping with exact identity preservation and length rejection. |
 | Firmware | `idf.py build` in an activated ESP-IDF environment | Source/configuration compile; no hardware behavior. |
 
 ### Physical proof
@@ -2149,7 +2168,7 @@ latency fix.
 | Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | Prior exact-`466c826` ordered delivery and cleanup strengthen run-scoped F5 no-loss support. Scanning/recovery and non-formatting mount failure exist, but recovery/fault injection was out of scope and wider power-loss/filesystem durability plus F3 remain unresolved. |
 | Sixty-second outage capacity / F7 | **Partial / Unverified** | The prior exact-`466c826` checkpoint's empty FATFS reported `7,237,632` usable free bytes, passing the `5,210,464`-byte K8 precondition. The 60-second outage/catch-up run is explicitly deferred and was not performed. |
 | Lifecycle and primary acceptance evidence | **Partial / Unverified overall** | The prior exact-`466c826` primary remains the recorded K1-K7/K9 pass, but both August 10 30-minute power-save arms failed E8/K6 and the later clean 5-second-timeout candidate failed the same gates after 13 minutes. Exact `0b080e55` establishes B5 and repeats short-run K4/K5/K9 evidence. K8, reliable E8/K6 behavior, wider retry/failure behavior, durability, and overall completion remain open. |
-| Minimal receiver | **Implemented** | Route, fail-closed token validation, idempotence, artifacts, summaries, conflict handling, and the injective/path-safe run-directory mapping with exact identity and length checks are receiver-tested. |
+| Minimal receiver | **Implemented / receiver-tested** | Route, fail-closed token validation, canonical complete-payload validation before artifact creation or acknowledgment, idempotence, artifacts, summaries, conflict handling, and the injective/path-safe run-directory mapping are covered by the 39-test receiver gate. This does not establish physical-board or demo-wide verification. |
 | Start/Stop-only interface | **Implemented** | No Play or local playback path remains. |
 | Wi-Fi status and upload counts | **Implemented / Unverified** | E3 and G4 passed in the prior exact-`466c826` primary; its Recording counts matched structured `7/0`, and Complete reached `15/0`. During clean candidate `esp32s3-dev-261994791`, the operator's awakened display showed Recording / Uploaded 37 / Pending 0 in agreement with the structured state and issued no command. Count presentation is strengthened, but controlled Offline and complete G3/G5 behavior remain incomplete. |
 | Upload error status | **Implemented / Unverified** | `Upload error` was observed after Stop and absent after final drain, while exact-identity source behavior remains implemented. Continuous visual persistence through the matching ACK was not observed and the fault matrix was unrun, so E9/G5 remain Not Established. |
@@ -2223,7 +2242,8 @@ requirements.
 | H1, H7, H8, H9 | Sections 1, 7 | Implemented minimal one-device receiver scope |
 | H2 | Sections 4, 8, 12 | Partial; the prior exact-`466c826` primary and secondary IDs were distinct within one boot, but boot-relative identity is not guaranteed unique across reboot |
 | H3 | Sections 6, 7, 11, 12 | The prior exact-`466c826` sessions each reset to index 1 and produced exact ordered sets; receiver namespaces remain implemented/tested, while H2's cross-reboot gap is separate |
-| H4, H5, H6 | Sections 6, 7, 11 | Implemented and receiver-tested, including exact original run identity, alias/path containment, and diagnostic-only checksum conflicts without duplicate/replaced audio |
+| H4 | Sections 6, 7, 11, 12 | Implemented and receiver-tested: checksum-matching truncated or structurally inconsistent canonical PCM WAV bodies are rejected before artifact creation or acknowledgment; the full receiver gate passes 39 tests, without implying physical-board or demo-wide verification |
+| H5, H6 | Sections 6, 7, 11 | Implemented and receiver-tested, including exact original run identity, alias/path containment, preserved metadata, and diagnostic-only checksum conflicts without duplicate/replaced audio |
 | I1, I2 | Section 10 | Implemented local ESP-IDF configuration; no provisioning UI |
 | I3 | Sections 10, 12 | Partial; tokens are fail-closed and not logged, but the configured SSID is logged |
 | I4 | Sections 6, 10, 11 | Implemented demo-token boundary with fail-closed receiver tests |

@@ -3,6 +3,7 @@ from __future__ import annotations
 from hashlib import sha256
 from io import BytesIO
 import json
+from struct import pack_into
 import unittest
 import wave
 
@@ -28,6 +29,18 @@ def _wav_bytes(*, frames: int = 16000, sample_rate: int = 16000, channels: int =
         wav_file.setframerate(sample_rate)
         wav_file.writeframes(b"\x00\x00" * channels * frames)
     return buffer.getvalue()
+
+
+def _replace_u16(body: bytes, offset: int, value: int) -> bytes:
+    updated = bytearray(body)
+    pack_into("<H", updated, offset, value)
+    return bytes(updated)
+
+
+def _replace_u32(body: bytes, offset: int, value: int) -> bytes:
+    updated = bytearray(body)
+    pack_into("<I", updated, offset, value)
+    return bytes(updated)
 
 
 def _headers(
@@ -90,6 +103,124 @@ def test_matching_collection_token_accepts_segment_and_creates_artifact(tmp_path
     assert run_summary["upload_retry_count"] == 0
     assert run_summary["proof_failure_reasons"] == []
     assert run_summary["proof_pass"] is True
+
+
+@pytest.mark.parametrize(
+    "truncation",
+    ["short-header", "header-only", "half-body", "partial-frame"],
+)
+def test_checksum_matching_truncated_wav_is_rejected_without_artifacts(
+    tmp_path,
+    truncation,
+):
+    client = TestClient(app)
+    valid_body = _wav_bytes()
+    if truncation == "short-header":
+        body = valid_body[:4]
+    elif truncation == "header-only":
+        body = valid_body[:44]
+    elif truncation == "half-body":
+        body = valid_body[: len(valid_body) // 2]
+    else:
+        body = valid_body[:-2]
+
+    response = client.post(
+        "/v1/device/audio-segments",
+        content=body,
+        headers=_headers(body),
+    )
+
+    assert response.status_code == 400
+    assert "invalid WAV segment" in response.json()["detail"]
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("offset", "delta"),
+    [(4, -4), (4, 4), (40, -4), (40, 4)],
+    ids=["riff-too-small", "riff-too-large", "data-too-small", "data-too-large"],
+)
+def test_inconsistent_wav_size_declaration_is_rejected_without_artifacts(
+    tmp_path,
+    offset,
+    delta,
+):
+    client = TestClient(app)
+    valid_body = _wav_bytes()
+    declared_size = int.from_bytes(valid_body[offset : offset + 4], "little")
+    body = _replace_u32(valid_body, offset, declared_size + delta)
+
+    response = client.post(
+        "/v1/device/audio-segments",
+        content=body,
+        headers=_headers(body),
+    )
+
+    assert response.status_code == 400
+    assert "invalid WAV segment" in response.json()["detail"]
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("update_riff_size", [False, True], ids=["undeclared", "riff-only"])
+def test_trailing_wav_bytes_are_rejected_without_artifacts(tmp_path, update_riff_size):
+    client = TestClient(app)
+    body = _wav_bytes() + b"JUNK"
+    if update_riff_size:
+        body = _replace_u32(body, 4, len(body) - 8)
+
+    response = client.post(
+        "/v1/device/audio-segments",
+        content=body,
+        headers=_headers(body),
+    )
+
+    assert response.status_code == 400
+    assert "invalid WAV segment" in response.json()["detail"]
+    assert not list(tmp_path.iterdir())
+
+
+def test_non_frame_aligned_wav_payload_is_rejected_without_artifacts(tmp_path):
+    client = TestClient(app)
+    body = _wav_bytes()[:-1]
+    body = _replace_u32(body, 4, len(body) - 8)
+    body = _replace_u32(body, 40, len(body) - 44)
+
+    response = client.post(
+        "/v1/device/audio-segments",
+        content=body,
+        headers=_headers(body),
+    )
+
+    assert response.status_code == 400
+    assert "invalid WAV segment" in response.json()["detail"]
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("body_mutator", "field"),
+    [
+        (lambda body: _replace_u32(body, 28, 64001), "byte-rate"),
+        (lambda body: _replace_u16(body, 32, 5), "block-align"),
+    ],
+    ids=["byte-rate", "block-align"],
+)
+def test_inconsistent_pcm_layout_is_rejected_without_artifacts(
+    tmp_path,
+    body_mutator,
+    field,
+):
+    client = TestClient(app)
+    body = body_mutator(_wav_bytes())
+
+    response = client.post(
+        "/v1/device/audio-segments",
+        content=body,
+        headers=_headers(body),
+    )
+
+    assert response.status_code == 400, field
+    assert "invalid WAV segment" in response.json()["detail"]
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize(

@@ -212,7 +212,7 @@ relax F1, F3, or F5.
 | H1 | The repository includes only the minimal receiver needed to prove device uploads. |
 | H2 | Each Start creates a unique session/run ID. |
 | H3 | Segments are numbered from 1 and stored under their run ID. |
-| H4 | The receiver validates WAV structure and checksum before acknowledging a segment. |
+| H4 | Before acknowledging a segment, the receiver validates its checksum and the current device's canonical PCM WAV structure, including exact RIFF/data/request-body length agreement, internally consistent format fields, and the complete readable frame payload. A truncated or structurally inconsistent body is rejected without creating receiver artifacts. |
 | H5 | Duplicate upload attempts must not create duplicate audio artifacts. |
 | H6 | The receiver preserves format, index, run ID, duration, and checksum metadata for later processing. |
 | H7 | The receiver does not transcribe, analyze, or concatenate audio during this demo. |
@@ -300,6 +300,7 @@ The normative rows in Section 6 and the measurable checks in Section 10 are froz
 - **Storage exhaustion:** capture ends visibly; audio quality is never reduced and older pending audio is never sacrificed to keep recording.
 - **Stop between boundaries:** an already-admitted in-progress recorder write may finish; after Stop acquires the recorder/session lock, read-but-not-admitted and later PCM is discarded and never persisted or transmitted. The admitted PCM is finalized as a shorter WAV before upload work completes.
 - **Repeated request:** the receiver treats an identical retry idempotently and does not create a second artifact.
+- **Truncated or structurally inconsistent WAV:** even when the checksum matches the received bytes, the receiver rejects the request before creating a run directory, audio artifact, summary, or acknowledgment.
 - **Reboot:** finalized pending files are recoverable; the file that was open at sudden power loss is outside recovery, is never uploaded as-is, and may require explicit local cleanup.
 - **Display sleep:** capture and upload state continue independently of whether the screen is awake.
 - **Acknowledgment cleanup failure:** the screen remains `Stopped · finalizing`; the session is not Complete and Start remains unavailable until cleanup succeeds and no WAV, sidecar, temporary sidecar, or reservation remains.

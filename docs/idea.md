@@ -269,6 +269,33 @@ At the current format, the device creates approximately **640 KB every 10 second
 | H8 | A cloud dashboard, accounts, database, Redis, and production infrastructure are not required. | Yes |
 | H9 | The proof supports one device at a time; multi-device scaling is outside scope. | Yes |
 
+#### Approved H4 complete-WAV-payload validation correction
+
+The receiver audit found that Python's WAV reader reports the frame count from
+the header without proving that all declared PCM bytes are present. A valid
+WAV whose 44-byte header declared a 64,044-byte file and 64,000-byte PCM
+payload was therefore still accepted after its request body was truncated to
+32,022 bytes, provided its checksum header matched those truncated bytes. Such
+an acceptance could return `SEGMENT_ACK` and authorize device cleanup even
+though half of the declared audio was absent.
+
+The approved H4 correction keeps the existing checksum, format, route, and
+artifact design, but requires the receiver to read the complete declared PCM
+payload before acknowledgment. Because the agreed device is the receiver's one
+WAV producer, acceptance is bounded to its canonical 44-byte PCM layout: the
+RIFF and data declarations must exactly match the request-body length, the
+format-derived byte rate and block alignment must be internally consistent,
+and the readable payload length must equal
+`frame_count * channels * sample_width`. An unexpected end of file, short frame
+read, trailing undeclared bytes, or inconsistent size/format declaration is
+invalid WAV structure. The receiver returns HTTP 400 and creates no run
+directory, WAV, per-segment summary, run summary, or acknowledgment for that
+request. Tests must reproduce the previously accepted truncated-body case with
+a checksum that matches the truncated bytes, prove structural-size rejection
+without artifacts, and retain the valid-upload and idempotence behavior. This
+is a bounded H4 correctness fix, not a new receiver, protocol, format, or
+persistence path.
+
 ### I. Configuration, privacy, and security
 
 | ID | Condition | Decision |
