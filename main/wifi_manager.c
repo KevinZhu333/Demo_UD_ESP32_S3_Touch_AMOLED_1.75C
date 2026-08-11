@@ -12,6 +12,12 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 #include "runtime_config.h"
+#include "sdkconfig.h"
+
+#if CONFIG_LOG_VERSION != 1 || !CONFIG_LOG_DYNAMIC_LEVEL_CONTROL || \
+    defined(CONFIG_LOG_TAG_LEVEL_IMPL_NONE)
+#error "I3 requires ESP-IDF log v1 dynamic per-tag control"
+#endif
 
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_STARTED_BIT BIT1
@@ -191,6 +197,8 @@ static esp_err_t wifi_manager_start_impl(void)
     }
 
     wifi_init_config_t init_config = WIFI_INIT_CONFIG_DEFAULT();
+    // ESP-IDF's wifi tag has SSID-bearing records at every log severity.
+    esp_log_level_set("wifi", ESP_LOG_NONE);
     ESP_RETURN_ON_ERROR(esp_wifi_init(&init_config), TAG, "esp_wifi init failed");
 
     ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_START, wifi_event_handler, NULL),
@@ -226,7 +234,7 @@ static esp_err_t wifi_manager_start_impl(void)
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start station failed");
 
     wifi_started = true;
-    ESP_LOGI(TAG, "Wi-Fi station started for SSID '%s'", ssid);
+    ESP_LOGI(TAG, "Wi-Fi station started");
     return ESP_OK;
 }
 

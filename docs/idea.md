@@ -309,6 +309,29 @@ persistence path.
 | I7 | Uploading raw audio to the selected receiver is allowed for this proof. | Yes |
 | I8 | Cloud audio retention and deletion can be handled manually during the demo. | Yes |
 
+#### Approved I3 configured-SSID log privacy correction
+
+I3 applies to the complete captured firmware log, including application-owned
+records and ESP-IDF component records. The configured station SSID remains
+local ESP-IDF configuration and is still copied into the station configuration
+passed to ESP-IDF, but its value must not appear in either source of log output.
+The application station-start record may report startup without identifying the
+network. Static inspection of the linked ESP-IDF Wi-Fi archives found
+SSID-rendering records at every driver log severity, including error and
+warning. The binary driver offers no selective format redaction, so before
+`esp_wifi_init()` firmware disables the exact ESP-IDF `wifi` tag with
+`ESP_LOG_NONE`. The firmware build must retain log version 1 plus dynamic
+per-tag log-level control for this exact-tag rule.
+
+This deliberately removes every diagnostic from the exact ESP-IDF `wifi` tag.
+Application-owned `wifi_manager` connection, reconnect, and error records and
+every other ESP-IDF tag remain at their configured levels. It does not change
+the SSID, password, token, endpoint, station mode, connection, reconnect,
+upload, UI, or network behavior. I3 remains physically unverified until
+sanitized serial evidence covering boot, initial connection, disconnection,
+reconnection, and a recording/upload session confirms that no configured SSID,
+password, or token value appears.
+
 ### J. Hardware and power
 
 | ID | Condition | Decision |

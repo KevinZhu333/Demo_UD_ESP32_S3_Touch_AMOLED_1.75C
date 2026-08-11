@@ -232,6 +232,19 @@ relax F1, F3, or F5.
 | I7 | Raw audio may be uploaded to the selected receiver for this proof. |
 | I8 | Receiver audio retention and deletion may be handled manually during the demo. |
 
+Under I3, the log boundary includes application-owned records and ESP-IDF
+component records. Firmware continues to read the configured station SSID from
+local ESP-IDF settings and pass it to ESP-IDF for station connection, but no
+firmware log may print its value. A station-start log may report startup without
+identifying the configured network. Before `esp_wifi_init()`, firmware must set
+`ESP_LOG_NONE` for the exact ESP-IDF `wifi` tag so no binary-driver severity can
+render the configured SSID. ESP-IDF log version 1 and dynamic per-tag log
+control must remain enabled for this rule. This intentionally suppresses every
+diagnostic from that exact tag while retaining application-owned `wifi_manager`
+connection, reconnect, and error records and leaving every other tag unchanged.
+It does not change Wi-Fi configuration, connection, reconnect, or upload
+behavior.
+
 ### 6.10 Hardware and power
 
 | ID | Requirement |

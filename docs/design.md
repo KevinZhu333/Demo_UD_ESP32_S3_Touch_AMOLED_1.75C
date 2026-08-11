@@ -2032,9 +2032,43 @@ defaults, documentation, test output, responses, or logs. Logs may contain
 non-secret device/run IDs, segment indexes, counters, and artifact paths.
 
 Receiver token enforcement for I4 is implemented and covered by tests.
-**Remaining I3 gap:** `wifi_manager` logs the configured SSID after station
-startup. Because the spec treats Wi-Fi credentials as non-loggable, that value
-must be removed or redacted before I3 is complete.
+**Implemented / Unverified (I3).** I3 covers the complete captured firmware
+log, not only application-owned records. A redacted audit of all 19 existing
+raw serial logs found 60 configured-SSID value occurrences from exactly two
+paths: 26 old `wifi_manager` station-start records and 34 ESP-IDF `wifi` INFO
+association records. It found no configured-password or configured-token value
+occurrence and no third exercised SSID-value path in those captures. The
+`runtime_config` warnings such as `Wi-Fi SSID is empty` report only absence and
+do not render a configured value.
+
+`wifi_manager` now emits a network-neutral station-start record. Before
+`esp_wifi_init()`, it sets the exact `wifi` tag to `ESP_LOG_NONE`. ESP-IDF 6.0.2
+installs the driver's default tag level in an earlier application-startup
+constructor specifically so an application may override it before
+`esp_wifi_init()`; that constructor also creates the tag entry that this call
+updates. Reconnect does not reset the tag.
+
+A linked archive, relocation, map, and ELF audit found 29 linked SSID-value
+format sections in the binary Wi-Fi driver: 2 error, 2 warning, 1 info, 11
+debug, and 13 verbose. All 29 caller paths resolve exclusively to `wifi_log`,
+whose literal tag is `wifi` and whose OS adapter target is `esp_log_writev`.
+No SSID-rendering caller resolves to an early, DRAM, ROM-print, direct-print,
+mixed, or unresolved path. The current ESP-IDF log version 1 implementation
+applies the dynamic exact-tag filter for `esp_log_writev` in every context. The
+current build enables dynamic tag control with the cache-and-linked-list
+implementation, and a compile-time guard rejects log version 2 or a
+configuration that disables dynamic or per-tag control. `ESP_LOG_NONE`
+therefore blocks every discovered SSID-rendering binary-driver path; warning or
+error would not.
+
+All diagnostics from the exact ESP-IDF `wifi` tag are now unavailable.
+Application-owned `wifi_manager` connection, reconnect, and error records and
+every other tag remain at their configured levels. `wifi_manager` still copies
+the configured SSID and password into `wifi_config.sta`, passes it to ESP-IDF,
+and retains the existing station mode, connection, reconnect, upload, UI, and
+network flow. Source inspection, the linked-image audit, and an ESP-IDF 6.0.2
+build establish only the software implementation. Physical serial observation
+has not been run for this privacy checkpoint.
 
 ## 11. Verification strategy
 
@@ -2066,8 +2100,8 @@ Evidence should include the run ID, receiver `summary.json`, ordered WAV files,
 timestamped device lifecycle records, observed UI counts and states, timing,
 and the listening result. Store evidence outside tracked source or in an
 ignored local location, and sanitize credentials before sharing it. In
-particular, logs containing the currently exposed SSID cannot serve as final
-I3-compliant evidence until that gap is fixed.
+particular, future I3 evidence must still be scanned to confirm that no
+credential or token value appears in captured logs.
 
 Normal-Wi-Fi checks use the configured fixed same-LAN receiver while it remains
 continuously reachable, with no intentionally induced impairment and zero
@@ -2076,6 +2110,7 @@ reservations at run start. Use these reproducible procedures:
 
 | Check | Procedure and pass condition |
 | --- | --- |
+| I3 | Capture sanitized serial output from boot through initial connection, at least one disconnection and reconnection, and a recording/upload session. Search the unredacted local capture for the exact configured SSID, password, and token values without copying those values into shared output. Require zero matches in application and ESP-IDF records, confirm the network-neutral application station-start record remains, confirm no exact-tag `wifi` driver record appears, and confirm application-owned connection/reconnect/session behavior still occurs. Retain only redacted evidence. This checkpoint remains Implemented / Unverified until that observation passes. |
 | B5 | Capture the one-shot `task_census_snapshot`, relevant `task_census_entry` and `task_census_check` records, and final `task_census_verdict` before `defer_net` deletes itself. Require a nonzero complete snapshot within capacity; exactly one live `audio_capture` at current/base 7, one live `lvgl` at 6, one live `audio_writer` at 5, one live `app_cmd` at 4, two live identity-distinct `swdraw` tasks at 3, one live `seg_upload` at 3, one live `defer_net` at 3, and zero or one live `wifi_retry` at 3; and capture strictly above every listed live non-capture task. Treat only Running, Ready, Blocked, or Suspended as live; Deleted or Invalid entries are excluded and cannot contribute to PASS. In sanitized evidence, alias or hash handle addresses while preserving distinct-identity proof. Also inspect startup order: I2S plus the exact 4 MiB PSRAM ring, recorder synchronization, writer, and capture task initialize before uploader/network startup. During concurrent display, rotation, and upload load, observe no I2S read, ring allocation/publication, writer, recorder, or capture-task failure. The terminal same-run metadata/summary must report `local_gap_count == 0` and `storage_overflow_count == 0`; repeat K4, K5, and K9 under that load. A census PASS without the loaded physical checks does not establish B5. |
 | E8 | For each nominal full segment in the normal-Wi-Fi run, pair the same-run/index `segment_event=finalized` and `segment_event=acked` records. Subtract their `event_monotonic_ms` values; every finalize-to-matching-ACK interval is less than 10 seconds. Preserve the matching writer-segment and uploader-attempt aggregate records to identify which existing stages consumed the interval; those records diagnose but do not replace the pass condition. For each uploader attempt, retain the bounded socket-write call count, exact-success completed bytes, single-call maximum, reporting-only over-1-second count, failure ordinal, last signed return, and negative-return `errno`; compare their internal consistency without treating them as a timeout or behavior gate, and do not infer call-delay distribution beyond the recorded maxima and defensible lower bounds. With the 16,384-byte internal scratch and derived 643,116-byte PSRAM snapshot, record both allocation successes plus internal/PSRAM free and largest-block diagnostics; require a current full WAV to use one 643,116-byte POST, 40 writes, 643,116 completed bytes, and zero request-body `wav_fread_total_us`. Exercise load/hash, POST, matching ACK, cleanup, and retry reload behavior; require every emitted task-lifetime `uploader_task_min_free_stack_bytes` minimum to remain at least 2,048 bytes and repeat the B5 loaded capture/listening gates without imposing a new arbitrary heap threshold. |
 | G5 / E9 | While Wi-Fi remains connected and capture continues, inject representative retryable failures after the Wi-Fi gate: SHA/WAV access, HTTP-client initialization/open/write/status/read, and mismatched ACK. For each, the WAV and canonical sidecar remain, the pending count stays nonzero, and `Upload error` appears without leaving the current lifecycle state. Record the bound run/index; reconnect, retry start, Stop, refresh, sleep/wake, and an unrelated ACK must not clear it. The same run/index matching ACK must clear it before cleanup, and a pure disconnected Wi-Fi wait must not raise it. The source path is implemented; this fault-injection procedure remains physically unverified. |
@@ -2177,7 +2212,7 @@ latency fix.
 | Firmware run identity / H2 | **Partial** | The boot-relative run ID distinguishes Starts within one boot but is not guaranteed unique across reboot. |
 | Receiver run namespace / H3 | **Implemented** | Canonical lowercase IDs remain compatible; every other accepted exact UTF-8 ID has a disjoint hex directory, with alias/path/case tests. |
 | Completion UI | **Implemented; run-scoped physical pass** | The prior exact-`466c826` primary and secondary observed Complete only after exact ACK and cleanup events. This supports G7/G9 without treating session Complete as A2 demo completion; G6 remains open. |
-| Configuration and secret handling | **Partial** | Receiver token enforcement fails closed and local `sdkconfig` is ignored, but the configured SSID is currently logged. |
+| Configuration and secret handling | **Implemented / Unverified** | Receiver token enforcement fails closed and local `sdkconfig` is ignored. The application record is network-neutral, and exact-tag `wifi` output is disabled at every severity while application-owned connection/reconnect/error diagnostics and configuration/connection flow remain intact. Physical boot/connect/disconnect/reconnect/session serial observation was not run for this privacy-only checkpoint. |
 | Display sleep and double-tap wake | **G8/K9 Pass; repeated on the clean candidate** | The prior exact-`466c826` primary passed at counts `7/0`, exact `0b080e55` repeated at `4/0`, and clean candidate `esp32s3-dev-261994791` again woke during Recording with operator-observed `37/0` matching structured counts and no command. |
 | Prior exact-`466c826` K acceptance set | **K1-K7 and K9 Pass; K8 Not Established / deferred** | Primary duration, exact artifacts, duration agreement, K4 listening, upload overlap, bounded backlog, final-partial timing, and sleep/wake/count checks passed. No outage/catch-up test was run. |
 | A1-J5 plus K1-K9 completion gate | **Partial / Unverified** | K8, E9/G5, G6, controlled G3 Offline presentation, durability/recovery, and other normative gaps remain; the demo must not be declared complete. |
@@ -2245,7 +2280,7 @@ requirements.
 | H4 | Sections 6, 7, 11, 12 | Implemented and receiver-tested: checksum-matching truncated or structurally inconsistent canonical PCM WAV bodies are rejected before artifact creation or acknowledgment; the full receiver gate passes 39 tests, without implying physical-board or demo-wide verification |
 | H5, H6 | Sections 6, 7, 11 | Implemented and receiver-tested, including exact original run identity, alias/path containment, preserved metadata, and diagnostic-only checksum conflicts without duplicate/replaced audio |
 | I1, I2 | Section 10 | Implemented local ESP-IDF configuration; no provisioning UI |
-| I3 | Sections 10, 12 | Partial; tokens are fail-closed and not logged, but the configured SSID is logged |
+| I3 | Sections 10, 11, 12 | Implemented / Unverified; the application record is network-neutral and exact ESP-IDF `wifi` output is disabled before driver initialization, while physical boot/connect/disconnect/reconnect/session serial observation remains unrun |
 | I4 | Sections 6, 10, 11 | Implemented demo-token boundary with fail-closed receiver tests |
 | I5, I6 | Sections 3, 4, 8 | Prior exact-`466c826` physical evidence shows explicit Start, awake Recording, one Stop, and nonempty final-partial delivery; exact F8 sample-admission proof and Offline/local-recording presentation remain incomplete |
 | I7, I8 | Sections 7, 10 | Implemented raw-audio/manual-retention demo boundary |
