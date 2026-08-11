@@ -1972,6 +1972,100 @@ G3 Offline presentation, retry/failure and recovery paths, durability, and the
 other documented normative gaps remain open. The overall demo remains
 **Partial / Unverified**.
 
+### Exact-`c7a0bfa` I3 normal-path and 80-minute run
+
+The August 11 privacy checkpoint is retained in the ignored private evidence
+roots
+`device-audio-segments/evidence/i3-log-privacy-20260811T034809Z` and
+`device-audio-segments/evidence/i3-ssid-log-privacy-20260811T034850Z`. The
+flashed application was built from exact commit
+`c7a0bfaf960aaf32b45be48de0c099d1c20d6e07`; the boot reported app version
+`c7a0bfa`. The private build verification passed `14/14` checks and identifies
+the 1,497,344-byte application BIN by SHA-256
+`e19e611e7f27bb23f1b0bbca2ea9294d226ecc4b8cee08c3e8977df730532c5d`
+and the application ELF by SHA-256
+`10140bcc32a467bc13f425c7306f62a6ca886a7316bdd30e0a869e9e4d215e83`.
+Those generated build artifacts and both evidence roots remain private and
+ignored.
+
+The single-open, DTR/RTS-disabled serial capture spanned boot, initial
+connection, and run `esp32s3-dev-476478792`. The operator observed connected
+Ready with Uploaded/Pending `0/0`, then physically started recording at
+`2026-08-11T04:20:58.017378+00:00` (`12:20:58.017378` CST). The device session
+remained recording until the operator physically pressed Stop at
+`2026-08-11T05:41:14.491863+00:00` (`13:41:14.491863` CST). The device Stop
+boundary reported `session_duration_ms=4,816,645`, or `80 min 16.645 s`, with
+no intervening stop or restart. No mid-run visual Recording/count observation
+was recorded.
+
+The device finalized exact indexes `1..480`: indexes `1..479` were each
+`10,048 ms`, and final partial index 480 was `3,648 ms`, 233,472 PCM bytes, and
+58,368 frames. The terminal stopped record reported
+started/finalized/enqueued `480/480/480`, uploaded 479 at that instant, and
+retry/local-gap/storage-overflow counts `0/0/0`. Index 479 ACKed 796 ms after
+Stop. Final index 480 finalized 1,067 ms, ACKed 1,996 ms, and completed cleanup
+2,282 ms after Stop; pending then remained zero. The operator subsequently
+reported `Complete`, Uploaded 480, Pending 0. These UI facts are
+operator-attributed rather than screenshot evidence, and the intermediate G6
+`Stopped · finalizing` presentation was not observed.
+
+The receiver run namespace contains 480 WAVs, 480 per-segment summaries, and
+one run summary. Independent verification found exact indexes `1..480`, zero
+missing, duplicate, checksum, format, or metadata mismatches, and
+`proof_pass=true`. Receiver PCM totals `4,816.640 s`, 5 ms below the device
+monotonic duration. The private lossless ordered concatenation is decoded-PCM
+byte-identical to the ordered sources; its container SHA-256 is
+`9a47254a56ae5ff1fdb49c8392cd58715b3d34df612c3d3b42cf88161fe82e3c`
+and its ordered PCM SHA-256 is
+`04ac53f41a60b5466e30b3d66af4679d3d4e396cd14e817b429a72615c515912`.
+No listening result was recorded, so this integrity result does not establish
+K4.
+
+This run passes K1, K2, K3, K6, and K7. There were 478 matching ACKs before
+Stop, which provides device-side recording/upload concurrency support, but the
+missing mid-run visual Recording/count observation leaves K5 Not Established
+for this run. Structured pending counts matched
+`finalized_count - acked_count`, peaked at 2, and reached the terminal zero
+1,996 ms after Stop. The nonempty final partial also ACKed 1,996 ms after Stop.
+K4 listening, K8 outage/catch-up, and K9 sleep/double-tap were not performed
+for this run.
+
+The same run **fails E8**. Of 479 nominal full segments, only `467/479` had a
+finalize-to-matching-ACK interval below 10,000 ms. Latency was
+`2,014 / 3,823.864 / 6,036 / 17,815 ms` minimum/mean/p95/maximum; indexes
+112-114, 125-131, and 180-181 were the twelve failures. No impairment was
+intentionally induced, device records contain no Wi-Fi disconnect or upload
+retry, and a bounded receiver-health sample was `423/423` HTTP 200 responses
+with zero sample errors from `12:24:31.112` through `13:34:57.321` CST. That
+health window does not cover the first or final minutes of the run and is not
+claimed as full-window reachability proof. The long run therefore strengthens
+run-scoped K evidence but does not establish reliable E8 behavior.
+
+For the normal path actually observed, the private exact-value scan found zero
+configured SSID, password, and token occurrences in both the private capture
+and sanitized log. It also found zero exact-tag ESP-IDF `wifi` records, zero
+legacy SSID-bearing application station-start records, one network-neutral
+station-start record, and one application connection record. No application
+disconnect, reconnect-scheduled, or second connection record occurred because
+the required disconnection/reconnection procedure was not performed. The
+overall verifier therefore correctly reports `FAIL`, and I3 remains
+**Implemented / Unverified** rather than passed.
+
+The following SHA-256 values identify the non-payload evidence reports without
+reproducing private serial/audio content, credentials, the token, or the LAN
+endpoint:
+
+| Evidence report | SHA-256 |
+| --- | --- |
+| `serial.sanitized.log` | `d79385dd812bc99b0f8b17a36518a72c60aac7738810f94ec81981c9d454dfbc` |
+| `serial-capture-ready.sanitized.json` | `bd03fe34b87dc6be31e3f8e1f87d797d9d6be44c516933787b468767f4a1e029` |
+| `serial-capture-end.sanitized.json` | `c88bbbdccf83e1e29e82ca5cd45fd3596c2ffb50bc3907e7d5b79cd51b8ec46f` |
+| `i3-verification.sanitized.json` | `b82674eaae2db23dd4556f5cb7f9e91699810e3d69aeecbad86a25dbf3de1c80` |
+| `rotation-build-verification.json` | `ec3ba86e7badc8e9220a4313e13234c7df9f96b65f1b6318e0f63138cfaef54d` |
+| `receiver-health-summary-1335.json` | `b11018dc89b5a1da5f60a6f7bf1aced321b730ceb4acbb0a39c0bea08cd007f6` |
+| `receiver-terminal-verification-index480.json` | `91c25e619d274ffe1296b1c61fb7755bb6b03840690009349609496d2101e57b` |
+| `esp32s3-dev-476478792-lossless-ordered.validation.json` | `0f5d0fdb9bac5d95278151a2ebe7b43c733dc4aac979b1824dc32aaeb9c69a88` |
+
 ## 10. Configuration and secret boundaries
 
 Device values come from ESP-IDF **Project Runtime Configuration** and are kept
@@ -2067,8 +2161,10 @@ every other tag remain at their configured levels. `wifi_manager` still copies
 the configured SSID and password into `wifi_config.sta`, passes it to ESP-IDF,
 and retains the existing station mode, connection, reconnect, upload, UI, and
 network flow. Source inspection, the linked-image audit, and an ESP-IDF 6.0.2
-build establish only the software implementation. Physical serial observation
-has not been run for this privacy checkpoint.
+build establish the software implementation. The exact-`c7a0bfa` physical
+capture above now establishes boot, initial-connect, and recording-session
+privacy on the observed normal path. It did not include a disconnection and
+reconnection, so the complete I3 physical procedure remains unverified.
 
 ## 11. Verification strategy
 
@@ -2099,9 +2195,10 @@ same-build K1-K9 claim.
 Evidence should include the run ID, receiver `summary.json`, ordered WAV files,
 timestamped device lifecycle records, observed UI counts and states, timing,
 and the listening result. Store evidence outside tracked source or in an
-ignored local location, and sanitize credentials before sharing it. In
-particular, future I3 evidence must still be scanned to confirm that no
-credential or token value appears in captured logs.
+ignored local location, and sanitize credentials before sharing it. The
+exact-`c7a0bfa` normal-path capture passed the exact-value scan, but the
+remaining I3 disconnection/reconnection capture must repeat that scan and the
+exact-tag/application-lifecycle checks before I3 can pass.
 
 Normal-Wi-Fi checks use the configured fixed same-LAN receiver while it remains
 continuously reachable, with no intentionally induced impairment and zero
@@ -2183,7 +2280,12 @@ retry, and drain one body-timeout segment. The clean exact-candidate run
 `esp32s3-dev-261994791` then preserved all exact indexes `1..79` and passed K7,
 but failed E8 for segments 57 through 65 and failed K6 with pending peak 3.
 The safe retry correction is therefore retained without claiming a normal-link
-latency fix.
+latency fix. The later exact-`c7a0bfa` 80-minute run passed K1, K2, K3, K6,
+and K7 for exact indexes `1..480`, but failed E8 at `467/479` with a 17,815 ms
+maximum. Its normal-path privacy scan was clean; absent disconnect/reconnect
+evidence keeps I3 Implemented / Unverified. K4, K5, K8, and K9 were not
+established for that run, so it is not a same-build K1-K9 result and does not
+complete the demo.
 
 | Area | Status | Evidence or gap |
 | --- | --- | --- |
@@ -2194,7 +2296,7 @@ latency fix.
 | Capture priority / B5 | **Established / Pass for exact `0b080e55`** | The complete census passed with `audio_capture` 7/7 above `lvgl` 6/6, `audio_writer` 5/5, `app_cmd` 4/4, two distinct `swdraw` tasks at 3/3, `seg_upload` 3/3, `defer_net` 3/3, and permitted `wifi_retry` count 0. Startup order and the loaded capture/display/rotation/upload checks passed with zero capture-path failures and terminal gap/overflow counts zero; K4/K5/K9 also passed. The two earlier stopped procedures remain preserved as failed history. |
 | Storage/ring failure / F6 | **Implemented / Unverified** | Source behavior and historical `esp32s3-dev-430086770` storage-exhaustion support remain. F6 was not exercised in the prior exact-`466c826` run, and wider fault coverage remains unverified. |
 | Sequential upload and closed-file isolation | **Implemented; E7 Pass** | In the prior exact-`466c826` checkpoint, one worker delivered and cleaned exact retry-zero FIFO indexes `1..15` and then `1..7`. Lowest-index selection and active-WAV exclusion remain implemented; oversized-file blocking and retry reload still require physical fault testing. |
-| E8 uploader diagnostics, snapshot, and no-progress timeout | **Fault path verified; normal E8/K6 candidate rejected** | The prior primary passed `14/14` and exact `0b080e55` passed `9/9`, but the August 10 exact-current 30-minute default arm passed only `160/182` and the rejected `WIFI_PS_NONE` arm passed `173/183`. Auxiliary run `esp32s3-dev-994774787` retained and retried a timed-out segment safely. Clean candidate `esp32s3-dev-261994791` then passed only `69/78`: segment 57 ACKed after `27.526 s`, segments 57-65 failed E8, and pending peaked at 3. The run was stopped after `791.926 s` once rejection was irreversible, so the candidate fails rather than establishes the planned 30-minute gate. |
+| E8 uploader diagnostics, snapshot, and no-progress timeout | **Fault path verified; normal E8 reliability open** | The prior primary passed `14/14` and exact `0b080e55` passed `9/9`, but the August 10 exact-current 30-minute default arm passed only `160/182` and the rejected `WIFI_PS_NONE` arm passed `173/183`. Auxiliary run `esp32s3-dev-994774787` retained and retried a timed-out segment safely. Clean candidate `esp32s3-dev-261994791` passed only `69/78`. The later exact-`c7a0bfa` 80-minute run passed K6 with pending peak 2, but still failed E8: `467/479` full segments passed and the maximum was `17,815 ms`. These runs do not establish reliable normal-link E8 behavior. |
 | Uploader scratch/snapshot allocation | **Physically passed for bounded correction and exact-`0b080e55` regression** | Exact `0b080e55` repeated successful ring, 16,384-byte scratch, 643,116-byte snapshot, and uploader-task creation with a 4,184-byte minimum free stack. No heap threshold, broad memory-safety conclusion, or verified allocation/retry failure behavior is inferred. |
 | Finalized retention / F1 | **Partial / Unverified** | Prior exact-`466c826` primary indexes `1..15` and secondary indexes `1..7` remained through matching ACK and cleanup, strengthening qualified run-scoped support. The prior panic-reboot result still leaves pre-ACK reboot readability and filesystem/power-loss durability incomplete. |
 | ACK-driven deletion / F2 | **Implemented; physically passed** | In the prior exact-`466c826` checkpoint, matching ACK drove exact WAV/sidecar cleanup for primary `1..15` and secondary `1..7`. Cleanup-failure retry without reposting remains statically implemented but physically untested. |
@@ -2202,19 +2304,20 @@ latency fix.
 | Interrupted empty active-WAV cleanup | **Implemented / physically passed for the exact zero-byte case** | A complete read-only August 10 pre-image parsed to the sole artifact `segment_000005.wav` at zero bytes with no sidecar. App-only flash SHA-256 `588bcac2e60f18a4031ce6fba974d69d1ce21dcd39b4cf70d08326168669b586` emitted one recovery event at `1,609 ms`, made no HTTP attempt for index 5, and a second complete partition image parsed empty. Nonzero, sidecar-bearing, and size-ambiguous negative cases remain source-preserved but physically untested. |
 | Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | Prior exact-`466c826` ordered delivery and cleanup strengthen run-scoped F5 no-loss support. Scanning/recovery and non-formatting mount failure exist, but recovery/fault injection was out of scope and wider power-loss/filesystem durability plus F3 remain unresolved. |
 | Sixty-second outage capacity / F7 | **Partial / Unverified** | The prior exact-`466c826` checkpoint's empty FATFS reported `7,237,632` usable free bytes, passing the `5,210,464`-byte K8 precondition. The 60-second outage/catch-up run is explicitly deferred and was not performed. |
-| Lifecycle and primary acceptance evidence | **Partial / Unverified overall** | The prior exact-`466c826` primary remains the recorded K1-K7/K9 pass, but both August 10 30-minute power-save arms failed E8/K6 and the later clean 5-second-timeout candidate failed the same gates after 13 minutes. Exact `0b080e55` establishes B5 and repeats short-run K4/K5/K9 evidence. K8, reliable E8/K6 behavior, wider retry/failure behavior, durability, and overall completion remain open. |
+| Lifecycle and primary acceptance evidence | **Partial / Unverified overall** | The prior exact-`466c826` primary remains the recorded K1-K7/K9 pass. Exact `0b080e55` establishes B5 and repeats short-run K4/K5/K9 evidence. Exact `c7a0bfa` adds an 80-minute K1/K2/K3/K6/K7 pass for `1..480`, but fails E8; absent mid-run UI evidence leaves K5 Not Established, and K4/K8/K9 were not exercised. Reliable E8, K8, wider retry/failure behavior, durability, and overall completion remain open. |
 | Minimal receiver | **Implemented / receiver-tested** | Route, fail-closed token validation, canonical complete-payload validation before artifact creation or acknowledgment, idempotence, artifacts, summaries, conflict handling, and the injective/path-safe run-directory mapping are covered by the 39-test receiver gate. This does not establish physical-board or demo-wide verification. |
 | Start/Stop-only interface | **Implemented** | No Play or local playback path remains. |
-| Wi-Fi status and upload counts | **Implemented / Unverified** | E3 and G4 passed in the prior exact-`466c826` primary; its Recording counts matched structured `7/0`, and Complete reached `15/0`. During clean candidate `esp32s3-dev-261994791`, the operator's awakened display showed Recording / Uploaded 37 / Pending 0 in agreement with the structured state and issued no command. Count presentation is strengthened, but controlled Offline and complete G3/G5 behavior remain incomplete. |
+| Wi-Fi status and upload counts | **Implemented / Unverified** | E3 and G4 passed in the prior exact-`466c826` primary; its Recording counts matched structured `7/0`, and Complete reached `15/0`. Exact `c7a0bfa` began from operator-observed connected Ready `0/0` and ended at Complete `480/0`, matching terminal ACK/cleanup state. Count presentation is strengthened, but the new evidence is operator-attributed without a screenshot and controlled Offline plus complete G3/G5 behavior remain incomplete. |
 | Upload error status | **Implemented / Unverified** | `Upload error` was observed after Stop and absent after final drain, while exact-identity source behavior remains implemented. Continuous visual persistence through the matching ACK was not observed and the fault matrix was unrun, so E9/G5 remain Not Established. |
-| Post-Stop progression / G6/G7 | **G7 Pass, run-scoped; G6 Not Established** | Prior exact-`466c826` ACK/cleanup events and observed Complete `15/0` pass the cleanup-gated G7 result run-scoped. `Stopped · finalizing` was not observed, so G6 remains Not Established. |
+| Post-Stop progression / G6/G7 | **G7 Pass, run-scoped; G6 Not Established** | Prior exact-`466c826` ACK/cleanup events and observed Complete `15/0` pass the cleanup-gated G7 result run-scoped. Exact `c7a0bfa` repeated terminal ACK/cleanup through index 480 and operator-observed Complete `480/0`. `Stopped · finalizing` was not observed, so G6 remains Not Established. |
 | Second-session storage safety / G9 | **Pass, run-scoped** | The prior exact-`466c826` secondary `esp32s3-dev-520476772` started after primary Complete with a distinct ID and reset counts, then drained exact indexes `1..7` to Complete `7/0`. No Start-before-Complete attempt or Wi-Fi-lost-after-Complete procedure occurred; index-1-only was an extra missed procedure, not a G9 requirement. |
 | Firmware run identity / H2 | **Partial** | The boot-relative run ID distinguishes Starts within one boot but is not guaranteed unique across reboot. |
 | Receiver run namespace / H3 | **Implemented** | Canonical lowercase IDs remain compatible; every other accepted exact UTF-8 ID has a disjoint hex directory, with alias/path/case tests. |
-| Completion UI | **Implemented; run-scoped physical pass** | The prior exact-`466c826` primary and secondary observed Complete only after exact ACK and cleanup events. This supports G7/G9 without treating session Complete as A2 demo completion; G6 remains open. |
-| Configuration and secret handling | **Implemented / Unverified** | Receiver token enforcement fails closed and local `sdkconfig` is ignored. The application record is network-neutral, and exact-tag `wifi` output is disabled at every severity while application-owned connection/reconnect/error diagnostics and configuration/connection flow remain intact. Physical boot/connect/disconnect/reconnect/session serial observation was not run for this privacy-only checkpoint. |
+| Completion UI | **Implemented; run-scoped physical pass** | The prior exact-`466c826` primary and secondary support G7/G9 through Complete after exact ACK/cleanup and a second session. Exact `c7a0bfa` repeated the G7 Complete result at operator-observed `480/0` after final ACK/cleanup, but did not run a second session and adds no G9 evidence. Session Complete is not A2 demo completion; G6 remains open. |
+| Configuration and secret handling | **Implemented / Unverified** | Receiver token enforcement fails closed and local `sdkconfig` is ignored. Exact `c7a0bfa` physically passed the boot/initial-connect/session normal-path scan: configured SSID/password/token exact-value counts were zero in private and sanitized captures, the network-neutral application station-start record remained, and the exact ESP-IDF `wifi` tag count was zero. No disconnect/reconnect occurred, so full I3 application reconnect-flow evidence remains unrun and I3 does not pass. |
 | Display sleep and double-tap wake | **G8/K9 Pass; repeated on the clean candidate** | The prior exact-`466c826` primary passed at counts `7/0`, exact `0b080e55` repeated at `4/0`, and clean candidate `esp32s3-dev-261994791` again woke during Recording with operator-observed `37/0` matching structured counts and no command. |
 | Prior exact-`466c826` K acceptance set | **K1-K7 and K9 Pass; K8 Not Established / deferred** | Primary duration, exact artifacts, duration agreement, K4 listening, upload overlap, bounded backlog, final-partial timing, and sleep/wake/count checks passed. No outage/catch-up test was run. |
+| Exact-`c7a0bfa` acceptance subset | **K1/K2/K3/K6/K7 Pass; E8 Fail; K4/K5/K8/K9 Not Established for this run** | The 4,816,645 ms run delivered exact indexes `1..480`, receiver audio differed by 5 ms, pending peaked at 2 and returned to zero 1,996 ms after Stop, and the 3,648 ms final partial ACKed at the same 1,996 ms boundary. Although 478 ACKs preceded Stop, no mid-run visual Recording/count observation was recorded, so K5 is not established. E8 passed only `467/479` full segments with a `17,815 ms` maximum. No K4 listening, K8 outage, or K9 sleep/wake procedure was performed. |
 | A1-J5 plus K1-K9 completion gate | **Partial / Unverified** | K8, E9/G5, G6, controlled G3 Offline presentation, durability/recovery, and other normative gaps remain; the demo must not be declared complete. |
 
 ## 13. Key tradeoffs
@@ -2258,7 +2361,7 @@ requirements.
 | E4, E5, E7 | Sections 4, 5, 8, 9 | The prior exact-`466c826` primary passed E5/E7 with ACKs during continued recording and exact FIFO indexes `1..15`; E4 outage behavior remains unverified and K8 is unrun |
 | E9 | Sections 3, 4, 5, 8, 11 | Exact-identity retry/error source paths and the bounded connected-timeout retry policy are implemented. Exact-candidate auxiliary run `esp32s3-dev-994774787` physically retained, retried, ACKed, and cleaned the same timed-out identity without FIFO overtaking; visual error-latch persistence, repeated/offline policies, and the wider fault matrix remain unverified, so E9 is not fully established |
 | E6 | Sections 2, 6 | Implemented HTTP POST only |
-| E8 | Sections 4, 5, 9, 11, 12 | Prior short checkpoints passed `14/14` and `9/9`, but the August 10 exact-current 30-minute default arm passed only `160/182`; its sole-variable `WIFI_PS_NONE` comparison passed `173/183` and was rejected. The timeout retry physically preserves a stalled segment, but clean candidate `esp32s3-dev-261994791` passed only `69/78`; segments 57-65 failed and the maximum was `27.526 s`. The candidate is rejected as an E8/K6 correction, and the stopped-early run does not establish a 30-minute pass |
+| E8 | Sections 4, 5, 9, 11, 12 | Prior short checkpoints passed `14/14` and `9/9`, but the August 10 exact-current 30-minute default arm passed only `160/182`; its sole-variable `WIFI_PS_NONE` comparison passed `173/183` and was rejected. Clean candidate `esp32s3-dev-261994791` passed only `69/78`. Exact `c7a0bfa` then passed `467/479`, with twelve failures and a `17,815 ms` maximum. K6 passed in that run with pending peak 2, but E8 still failed and reliable normal-link E8 behavior remains open |
 | E10 | Sections 2, 10 | Same-LAN HTTP implemented; public use requires HTTPS |
 | F1 | Sections 4, 6, 8, 12 | Partial/unverified; the prior exact-`466c826` primary `1..15` and secondary `1..7` strengthen qualified run-scoped retention-through-ACK/cleanup support, while wider power-loss durability remains incomplete |
 | F2 | Sections 6, 8, 12 | Implemented and physically passed in the prior exact-`466c826` checkpoint through exact ACK-driven cleanup for primary `1..15` and secondary `1..7`; cleanup-failure retry remains physically untested |
@@ -2271,7 +2374,7 @@ requirements.
 | G1, G2 | Sections 3, 12 | Implemented Start/Stop only; playback absent |
 | G3 | Sections 3, 5, 11, 12 | Connecting and Connected passed prior exact-`466c826` observation, but controlled Offline presentation was not exercised; G3 remains incomplete |
 | G5 | Sections 3, 5, 11, 12 | Prior exact-`466c826` structured/display count agreement supports the count presentation, but retry/error persistence and induced failure behavior remain unrun; complete G5 remains Not Established |
-| G6, G7 | Sections 3, 5, 11, 12 | Prior exact-`466c826` ACK/cleanup and Complete `15/0` pass G7 run-scoped; unobserved `Stopped · finalizing` leaves G6 Not Established |
+| G6, G7 | Sections 3, 5, 11, 12 | Prior exact-`466c826` ACK/cleanup and Complete `15/0` pass G7 run-scoped; exact `c7a0bfa` repeated ACK/cleanup through index 480 and operator-observed Complete `480/0`. Unobserved `Stopped · finalizing` leaves G6 Not Established |
 | G4, G8 | Sections 3, 12 | In the prior exact-`466c826` primary, G4 passed through observed Recording and G8/K9 passed the controlled sleep, one-double-tap, no-command, Recording/count-match procedure |
 | G9 | Sections 3, 8, 11, 12 | Passed run-scoped: the prior exact-`466c826` secondary `esp32s3-dev-520476772` started after primary Complete with reset counts and drained exact `1..7`. Pre-Complete rejection and Wi-Fi-lost-after-Complete were not exercised; index-1-only is not a requirement |
 | H1, H7, H8, H9 | Sections 1, 7 | Implemented minimal one-device receiver scope |
@@ -2280,13 +2383,13 @@ requirements.
 | H4 | Sections 6, 7, 11, 12 | Implemented and receiver-tested: checksum-matching truncated or structurally inconsistent canonical PCM WAV bodies are rejected before artifact creation or acknowledgment; the full receiver gate passes 39 tests, without implying physical-board or demo-wide verification |
 | H5, H6 | Sections 6, 7, 11 | Implemented and receiver-tested, including exact original run identity, alias/path containment, preserved metadata, and diagnostic-only checksum conflicts without duplicate/replaced audio |
 | I1, I2 | Section 10 | Implemented local ESP-IDF configuration; no provisioning UI |
-| I3 | Sections 10, 11, 12 | Implemented / Unverified; the application record is network-neutral and exact ESP-IDF `wifi` output is disabled before driver initialization, while physical boot/connect/disconnect/reconnect/session serial observation remains unrun |
+| I3 | Sections 9, 10, 11, 12 | Implemented / Unverified; exact `c7a0bfa` physically passed the normal-path boot/initial-connect/session scan with zero exact configured SSID/password/token occurrences, zero exact-tag ESP-IDF `wifi` records, and the network-neutral station-start record present. No disconnect/reconnect occurred, so the required reconnect lifecycle and repeated privacy scan remain unrun and I3 does not pass |
 | I4 | Sections 6, 10, 11 | Implemented demo-token boundary with fail-closed receiver tests |
 | I5, I6 | Sections 3, 4, 8 | Prior exact-`466c826` physical evidence shows explicit Start, awake Recording, one Stop, and nonempty final-partial delivery; exact F8 sample-admission proof and Offline/local-recording presentation remain incomplete |
 | I7, I8 | Sections 7, 10 | Implemented raw-audio/manual-retention demo boundary |
 | J1, J2, J3, J5 | Sections 1, 5, 9, 13 | J1-J3 remain fixed scope constraints. The prior bounded memory correction and exact-`0b080e55` regression retain J5 support. The August 10 power-save diagnostic was evidence-driven but explicit `WIFI_PS_NONE` failed E8/K6 and was not adopted. No heap threshold, broad memory-safety claim, or allocation/retry failure proof is inferred |
 | J4 | Sections 5, 9, 11 | Pass with qualification: the exact-`0b080e55` loaded regression repeated target-board capture, display, FATFS rotation, Wi-Fi, sequential snapshot upload, and receiver operation with zero capture-path failures. Wider demo acceptance remains open |
-| K1, K2, K3, K4 | Sections 9, 11 | The prior exact-`466c826` primary remains the recorded K1-K4 pass: `141,180 ms`; exact independent `1..15`; 4 ms duration difference; and operator `No findings` across 14 boundaries. Exact `0b080e55` repeated K4 with `No findings` across boundaries 1→2 through 9→10, but its `94,119 ms` duration does not establish K1 |
-| K5, K6, K7 | Sections 5, 8, 9, 11 | The prior exact-`466c826` primary remains a recorded K5-K7 pass, and exact `0b080e55` repeated K5. The August 10 default/`WIFI_PS_NONE` arms retained concurrent upload and both passed K7, but their pending peaks of 4 and 3 failed K6. Clean candidate `esp32s3-dev-261994791` likewise retained capture and passed K7 at `2.698 s`, but pending peak 3 failed K6. Reliable current K6 behavior remains open |
-| K8 | Sections 5, 8, 11, 12 | The prior exact-`466c826` usable-space precondition passed at 7,237,632 bytes; the separate 60-second outage/catch-up run is explicitly deferred, unrun, and unverified |
-| K9 | Sections 3, 9, 11, 12 | Passed in the prior exact-`466c826` primary, repeated at exact `0b080e55`, and repeated again in clean candidate `esp32s3-dev-261994791`: one double-tap woke the sleeping Recording display without a Start/Stop command, and the operator-observed `37/0` matched structured uploaded/pending counts |
+| K1, K2, K3, K4 | Sections 9, 11 | The prior exact-`466c826` primary remains the recorded K1-K4 pass. Exact `c7a0bfa` independently repeats K1-K3 with `4,816,645 ms`, exact device/receiver indexes `1..480`, and a 5 ms duration difference. Its lossless ordered PCM integrity check is not listening evidence, so K4 was not established for that run |
+| K5, K6, K7 | Sections 5, 8, 9, 11 | The prior exact-`466c826` primary remains a recorded K5-K7 pass, and exact `0b080e55` repeated K5. Exact `c7a0bfa` repeats K6/K7: pending peaked at 2 and reached terminal zero 1,996 ms after Stop, and the 3,648 ms final partial ACKed in 1,996 ms. Its 478 pre-Stop ACKs are device-side concurrency support only; absent mid-run visible Recording/count evidence, K5 is Not Established for that run. This K6 pass does not erase the documented E8 reliability failures |
+| K8 | Sections 5, 8, 11, 12 | The prior exact-`466c826` usable-space precondition passed at 7,237,632 bytes; exact `c7a0bfa` did not disconnect Wi-Fi. The separate 60-second outage/catch-up run is explicitly deferred, unrun, and unverified |
+| K9 | Sections 3, 9, 11, 12 | Passed in the prior exact-`466c826` primary, repeated at exact `0b080e55`, and repeated again in clean candidate `esp32s3-dev-261994791`. Exact `c7a0bfa` did not perform the sleep/double-tap procedure, so it adds no K9 evidence |
