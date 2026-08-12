@@ -1,254 +1,396 @@
-# Demo Spec · Always-on 可穿戴硬件 ·「开口循环 + 转发文章」全链路 Demo
+# ESP32 Device-to-Cloud Audio Demo Specification
 
-> **本文是什么**：本 Demo 的**需求与约束契约（spec）**。它定义"**做什么 / 为什么做 / 面向谁 / 成功标准 / 范围边界 / 输入输出 / 行为规则 / 异常情况**"，**不定义"怎么实现"**（架构、模块拆分、技术选型、接口细节、数据库、算法实现等属于 `design.md`）。
-> **怎么用**：开发 Agent（Claude Code / Codex 等）应**仅凭本文**产出 `design.md` 与后续实现，无需任何其它文档。本文是**自包含**的：所有术语在 §3 给出定义。
-> **稳定性约定**：本文是**尽量不改的契约**。§8 行为规则（RULE-*）与 §9 异常处理是**冻结条款**；需要随测试调整的只有 §11 的 **可调参数（PARAM-*）的数值**，调数值不算改契约。
-> **状态**：Spec v1 · **日期**：2026-06-18
+> **Document role:** Stable, self-contained contract for what the demo must prove and why.
+>
+> **Authority:** Agreed decisions are staged in [`idea.md`](idea.md) and become normative when promoted here. [`design.md`](design.md) must describe how this contract is met without redefining it. If the whiteboard and this specification disagree, implementation pauses until they are reconciled.
+>
+> **Status:** v1 · Agreed demo contract
+> **Date:** 2026-07-15
+> **Stability:** Change only after an explicit scope or behavior decision is agreed on the whiteboard.
 
----
+## 1. Background and problem
 
-## 1. 背景与要解决的问题（为什么做）
+This proof of concept must show that one ESP32 wearable device can capture speech continuously during a user-controlled session while short, complete audio segments are uploaded over Wi-Fi in the background. Upload work must not interrupt capture, and the receiver must obtain ordered, playable files.
 
-**产品一句话**：一台 always-on（整天在场采集）的可穿戴设备，在用户**最没有余力的时刻**，用一次"**双击 = 要 / 无视 = 算了**"的最小动作，替用户把"该做却做不到的小事"低摩擦地办掉；它**主动先递**，而不是等用户去问、去搜。
+For this demo, **always-on** means continuous recording between an explicit Start and Stop. Automatic recording from boot is future product context, not part of this hardware proof.
 
-**本 Demo 要解决的问题**：在投入自研硬件与复杂能力之前，用现成器件搭一条**端到端全链路**，回答两个问题：
+## 2. Goals and non-goals
 
-1. **链路是否可行**：从"采集/接收 → 处理 → 在用户空闲时主动递一句 → 用户 1-bit 确认 → 履约/播放 → （可选）外部续聊"这条链路，能否在真实条件下**端到端、尽量自动地**跑通。
-2. **主动打扰是否被接受**：用户在被设备**主动**递一句（而非自己发起）时，是否愿意以 1-bit 回应、且**不把它当骚扰**。
+### Goals
 
-> 这两个问题是后续一切的地基：链路不通或主动递不被接受，产品就不成立。
+- Let a user start and stop one continuous recording session from the device.
+- Close nominal 10-second WAV segments without gaps and upload closed segments while capture continues.
+- Tolerate at least 60 continuous seconds of Wi-Fi interruption by retaining finalized segments locally and retrying them in order.
+- Deliver verifiable, playable audio to one minimal receiver.
+- Expose only enough device status to make the proof observable.
 
----
+### Non-goals
 
-## 2. 目标与非目标
+- A production audio platform, multi-device service, dashboard, account system, database, Redis, or production operations.
+- Live WebSocket audio transport, multiple cloud protocols, or premature codec work.
+- Voiceprints, transcription, task extraction, Notion integration, idle detection, or other product intelligence.
+- Wi-Fi provisioning UI, OTA updates, production authentication, Bluetooth audio, local playback, or long-duration offline operation.
+- Battery optimization, multi-hour endurance claims, or automatic recording from boot.
 
-### 2.1 本 Demo 的目标（验收看这些，见 §10）
-- **G1 链路可行性**：两条轨道（§4）各自端到端跑通，且**尽量全自动、无人工硬断**。
-- **G2 主动递被接受**：真实用户在空闲时被主动推送后，达到可接受的"双击/不反感"比例。
-- **G3 守住契约**：§8 的行为规则**零违背**。
+## 3. Audience and terminology
 
-### 2.2 明确的非目标（本轮不做、不验证，**不得**因"顺手"而做）
-- **N1 不验证商业护城河**：不验证"按品味分发"和"带交易抽成（take-rate）的履约"。
-- **N2 不验证个性化深度**：不要求"越用越懂你的品味"成立（本轮的学习只到"择时变准"，见 §3）。
-- **N3 不做自研量产硬件**：仅用现成开发板与现成耳机/手机（见 §11）。
-- **N4 不做"替别人/自己花钱"的履约**（送礼/订位/引荐等）：留待后续阶段。
-- **N5 不追求"信息加工质量"**：摘要/音频/看板做到"可用"即可，**质量分不是成败标准**（见 RULE-11）。
+This specification is for firmware, receiver, test, and review work on the demo.
 
----
+| Term | Meaning |
+| --- | --- |
+| Session / run | One recording begun by Start and ended by Stop, with a unique run ID. |
+| Active segment | The WAV currently receiving microphone samples; it is outside the durability promise and is not eligible for upload. |
+| Finalized / closed segment | A WAV with complete finalized metadata that may be queued for upload; segment durability begins at this point. |
+| Nominal full segment | A segment whose target is 10.000 seconds and whose rotation follows the first whole admitted capture buffer that reaches or exceeds that target; metadata records its actual duration. |
+| Pending segment | A finalized segment that has not received a matching receiver acknowledgment. |
+| Normal Wi-Fi | A deterministic test condition in which the configured fixed same-LAN receiver is continuously reachable, no network impairment is intentionally induced, and the run starts with zero pending segment artifacts or reservations. |
+| Cloud / receiver | The minimal HTTP receiver used to prove delivery; it may run on the same LAN. |
+| Complete | Every finalized segment from the stopped session has received its matching acknowledgment, acknowledgment-driven local cleanup has succeeded, and no segment WAV, metadata sidecar, temporary sidecar, or upload/cleanup reservation remains. Start is unavailable until then. |
 
-## 3. 面向谁 & 术语表（自包含）
+## 4. Scope
 
-### 3.1 面向谁
-- **Demo 的测试用户**：都市高负荷的知识工作者/管理者/创始人/专业服务者（忙、时间紧、说得出很多"待办/想看"，愿意尝试 AI 硬件、对隐私务实但在意知情同意）。本轮只需 **3–6 名**这样的用户做小范围试用。
-- **本文的读者**：负责实现 Demo 的开发 Agent 与工程师。
+### In scope
 
-### 3.2 术语表（全文使用这些定义）
-- **always-on（整天在场采集）**：设备在佩戴期间持续采集（本 Demo 指持续录音并上传），不靠唤醒词、不靠用户按键启动。
-- **1-bit 推送 / 1-bit 确认**：系统主动递出**一条**提议，用户只需付出"1 比特"的反馈：**双击 = Yes（要）**；**无视/超时 = No（不要）**；**用户开口说话或有来电/消息打断 = ABORT（此刻不合适，静默中止）**。
-- **开口循环（open loop）/ action-item**：用户在日常言语中**说出口但未闭合**的待办意图，如"得跟财务核那笔款""slide 12 的数据要改""提醒供应商报价"。
-- **封板**：把当天若干"开口循环"一次性收拢、写入一个任务后端（清单/笔记），从而让用户"心里那件事被放下"。
-- **原位捕获**：在用户**已经在用的工具内**直接接走意图——本 Demo 指用户在**微信内**把文章/文档转发给服务号，而不是要求用户打开一个新 App。
-- **空闲（idle）**：用户当前**适合被打扰**的状态。判定信号至少包括：**静止或非驾驶移动 + 当前没有进行中的对话 + 非勿扰时段**（具体判定逻辑属 design，本文只规定"必须只在空闲时主动推送"）。
-- **冷状态**：用户情绪平稳、注意力不被强占的时刻（如通勤、睡前、起身离开工位）；与之相对的是"热状态"（交谈中、忙乱、情绪上头）。
-- **信息看板**：基于一篇/一组内容生成的、结构化、可阅读的摘要视图，支持用户做高亮/备注。
-- **音频对话**：基于主题生成的、可在耳机收听的口播/对谈式音频。
-- **MCP 续聊**：把某主题的内容包装成一个标准化接口（MCP = 让外部 AI Agent 接入工具/数据的开放标准），使用户能在**外部 Agent**（如 ChatGPT/Claude 等）里就该主题继续讨论。
-- **time-to-dark**：一次 1-bit 交互从屏幕亮起到熄灭所用时间；本 Demo 把"越短越好"作为屏幕的目标（与"停留时长"相反）。
-- **声纹门控**：尽量只保留"用户本人"的语音、过滤他人语音的机制（本 Demo 为"尽力而为"项）。
-- **take-rate（交易抽成）**：平台在用户成交时抽取的佣金。**本 Demo 不涉及**，仅在术语上说明，便于理解非目标 N1。
+- The ESP32-S3-Touch-AMOLED-1.75C board, its microphone, display, touch controls, and local storage.
+- Wi-Fi station connection to one preconfigured network.
+- 16 kHz, 16-bit, two-channel PCM capture as the initial format.
+- Uncompressed WAV segmentation, sequential HTTP POST upload, retry, and acknowledgment-driven deletion.
+- One wear-levelled FATFS volume on the existing internal-flash `storage`
+  partition as the device storage backend.
+- A minimal FastAPI receiver that validates and stores segments and metadata.
+- Physical-board verification of continuous capture, upload concurrency, retry, display sleep, and wake.
 
----
+### Out of scope
 
-## 4. 范围边界（In / Out of Scope）
+Everything not needed to prove the Start → continuous record → close/upload segment → repeat → Stop loop is excluded. In particular, this contract does not authorize a second transport, a second receiver, a new persistence platform, a cloud dashboard, or production infrastructure.
 
-### 4.1 范围内：两条轨道
-- **轨道 A · 转发文章（内容/钩子）**：用户经微信服务号转发文章/文档 → 系统处理 → 生成"音频对话 + 信息看板" → 空闲时 1-bit 主动推送 →（Yes 后）耳机播音频、手机出看板 →（可选）经 MCP 在外部 Agent 续聊。
-- **轨道 B · 开口循环（核心可行性验证）**：设备实时录音上传 → 系统抽取"开口循环/action-items" → 在"起身离开/关机"触发点 1-bit 主动推送 →（Yes 后）自动把开口循环**封板写入任务后端**。
+## 5. Black-box inputs and outputs
 
-### 4.2 范围外（本轮不做）
-- 任何"替用户向他人/商家发起的动作"（发消息给某人、下单、订位、送礼、引荐）。
-- 自研/量产硬件；端侧大模型推理；端侧"原文不出端"的隐私架构（本轮允许原文上云，见 §11/§12 约束与技术债）。
-- 真实的偏好图谱与"越用越懂品味"的学习闭环。
-- 多轮语音对话助理（设备端**不做**对话；多轮讨论只发生在外部 Agent 上，见 RULE-2）。
+### Inputs
 
----
+- Start and Stop touch actions.
+- Microphone PCM samples.
+- Wi-Fi connection, loss, and reconnection events.
+- Locally configured Wi-Fi credentials, upload endpoint, and demo collection token.
+- Display timeout and double-tap wake events.
 
-## 5. 系统输入 / 输出（黑盒 I/O 契约）
+### Outputs
 
-> 只规定"必须接收/产出什么信息"，不规定格式/协议/编码（属 design）。
+- Device states visible to the user: `Connecting to Wi-Fi`, `Ready`, `Recording`, `Recording · uploading segment N`, `Stopped · uploading N`, `Stopped · finalizing`, `Complete · N segments uploaded`, and `Wi-Fi lost · recording locally`; `Upload error` is a nonterminal indicator layered on the current recording or stopped state until the affected segment receives its matching acknowledgment.
+- Ordered, finalized WAV files sent by HTTP POST.
+- Receiver acknowledgments tied to the submitted session and segment.
+- Stored WAV files and enough metadata to verify format, order, duration, and checksum.
 
-### 5.1 输入
-- **IN-1 转发文档**：用户经微信服务号发来的**文章链接或文件**。系统必须能处理至少：网页链接、PDF、纯文本/Markdown 三类。
-- **IN-2 实时音频**：设备采集并上传的用户语音流，用于抽取开口循环。
-- **IN-3 用户 1-bit 反馈**：来自设备的 `Yes`（双击）/ `No`（无视或超时）/ `ABORT`（被打断）三态之一。
-- **IN-4 情境信号**：用于判定"空闲"与触发时机，至少包括：运动/驾驶状态、是否对话中、时间（时段）；位置/日历为可选增强。
+The final acceptance receiver is:
 
-### 5.2 输出
-- **OUT-1 1-bit 推送卡**（设备 1.75″ 屏）：一句话提议，一次只呈现**一张**；隐含语义为双击=Yes / 无视=No。
-- **OUT-2 音频对话**（蓝牙耳机）：轨道 A 在用户接受主题后按需生成的 10–15 分钟可听内容，目标时长由 `PARAM-AUDIO_LEN` 控制。
-- **OUT-3 信息看板**（手机）：轨道 A 的结构化摘要视图，支持用户高亮/备注。
-- **OUT-4 任务后端写入**（轨道 B，Yes 后）：把封板的开口循环写入一个任务清单/笔记后端。
-- **OUT-5 MCP 话题接口**：把主题/内容包装为 MCP 供外部 Agent 续聊；**禁止**经此接口暴露原始录音或逐字转写（见 RULE-6）。
+```text
+http://<host>:8000/v1/device/audio-segments
+```
 
----
+`<host>` is a documentation placeholder for the operator-selected receiver
+host configured locally in ignored `sdkconfig`. Test work must not assign or
+change host, device, access-point, or router network settings; an unreachable
+configured endpoint requires operator direction. This address is a same-LAN
+demo endpoint, not a public deployment.
 
-## 6. 功能需求（FR，逐条可测）
+## 6. Testable requirements
 
-> 句式：系统**必须**……。每条都应能被一个明确的测试验证。
+Every row in this section is normative.
 
-### 6.1 轨道 A · 转发文章
-- **FR-A1** 系统必须能接收用户经微信服务号转发的文章/文档（IN-1），并完成清洗、格式标准化与存储。
-- **FR-A2** 系统必须从已存内容中**提取主题/要点**。
-- **FR-A3** 系统必须基于主题生成**信息看板（OUT-3）**；音频对话（OUT-2）只在用户接受主题后，按 `PARAM-AUDIO_LEN` 目标时长生成。主题提取主路径可使用 NotebookLM，但必须经 Provider 抽象与唯一出境点；NotebookLM 不可用时允许 internal LLM degraded fallback 产出可推送 topic/board，fallback 不承诺跨文档 N:M 等价。
-- **FR-A4** 系统必须在用户**空闲时（§3 idle）**以 **1-bit 推送（OUT-1）**主动提议某个主题（例："想了解《{主题}》吗？"），**不得**要求用户主动去查找或打开；该卡不表示音频已就绪。
-- **FR-A5** 当用户在 FR-A7 播放提议中回应 `Yes`：系统必须播放音频对话（耳机）并在手机呈现信息看板；用户可在看板上做**高亮/备注**，且这些高亮/备注**首先属于用户自己**（可被用户取用），偏好信号只是副产品（见 RULE-10）。
-- **FR-A6** 系统必须能把某主题的内容包装为 **MCP 接口（OUT-5）**，使用户可在外部 Agent 就该主题继续讨论。
-- **FR-A7** 当用户接受 FR-A4 的主题后，系统必须持久化音频生成请求；音频就绪后，系统必须在新的空闲窗口以 **1-bit 推送（OUT-1）**主动提议播放该音频。
+### 6.1 Demo boundary
 
-### 6.2 轨道 B · 开口循环
-- **FR-B1** 设备必须能 always-on 实时录音并上传（IN-2）。
-- **FR-B2** 系统必须从语音转写中**抽取开口循环/action-items**（如"得跟进 X""别忘了改 Y"）。
-- **FR-B3** 系统必须在**"起身离开/关机"类冷状态触发点**，以 **1-bit 推送**提议把当天开口循环**封板**（例："今天 4 个开口循环，封板到明早第一格？"）。
-- **FR-B4** 当用户回应 `Yes`：系统必须**自动**把这些开口循环**写入任务后端（OUT-4）**，无需用户再做任何编辑或操作。
-- **FR-B5** 轨道 B 的捕获与履约**必须做到全自动**（不依赖人工兜底）——这是本 Demo"链路可行性"的关键观测点。
+| ID | Requirement |
+| --- | --- |
+| A1 | “Always-on” means continuously recording from Start until Stop, not automatically from boot. |
+| A2 | The receiver-side scope ends when complete, ordered, playable audio segments arrive at the receiver; receipt alone does not declare the demo complete. Completion still requires applicable evidence for every A-J requirement and physical-board passage of K1-K9. |
+| A3 | Voiceprint, transcription, extraction, Notion, idle detection, and product intelligence remain outside this demo. |
+| A4 | The demo supports only the ESP32-S3-Touch-AMOLED-1.75C board. |
+| A5 | Work must simplify the existing implementation rather than create another architecture. |
 
-### 6.3 设备与交互（两轨共用）
-- **FR-D1** 设备屏一次只显示**一张** 1-bit 卡：双击 = `Yes`；超时无操作 = `No`；用户开口或来电/消息 = `ABORT`。
-- **FR-D2** 任何一次 1-bit 交互结束后，屏必须**尽快熄灭**（追求小的 time-to-dark）；**禁止**自动加载下一条、**禁止**任何"继续看/猜你想看"的延展。
-- **FR-D3** 设备**禁止**呈现信息流、未读红点、可下滑历史列表或 App 启动器式网格（见 RULE-3、RULE-8）。
+### 6.2 Audio quality
 
-### 6.4 通用
-- **FR-G1** 系统**只在空闲时（§3 idle）**主动推送；**禁止**在用户对话中、驾驶中、勿扰时段打断。
-- **FR-G2** 系统必须对主动推送做**全局合并节流**：Track-A 主题提议、Track-A 播放提议与 Track-B 封板提议共用同一 `PARAM-COOLDOWN` 与 `PARAM-DAILY_CAP`；两次推送间隔不低于 `PARAM-COOLDOWN`，每日主动推送数不超过 `PARAM-DAILY_CAP`。
-- **FR-G3** 系统必须记录每次反馈（`Yes`/`No`/`ABORT`）并据此调整**后续推送时机**；其中 `ABORT` **只**用于调整"择时"，**不得**被当作"用户不喜欢该内容"（见 §9 EDGE-2）。
-- **FR-G4** 用户必须能**随时停止采集**并**删除**自己的数据（见 RULE-7、§11 隐私约束）。
+| ID | Requirement |
+| --- | --- |
+| B1 | “Best quality” means clear speech without clipping, corruption, dropouts, or boundary gaps, not music-grade hi-fi. |
+| B2 | The initial capture format is 16 kHz, 16-bit, two-channel PCM. |
+| B3 | An actual board recording must be tested before that format is permanently accepted. |
+| B4 | Mono may replace two-channel capture only if board testing shows that one channel adds no useful audio. |
+| B5 | The application capture task has strictly higher scheduler priority than application-controlled display, command, network-orchestration, and upload tasks. Capture-critical I²S, recorder, buffer, and task allocation completes before upload work begins; under concurrent load, there are no I²S read, recorder write, or capture-resource allocation failures, and terminal `local_gap_count` and `storage_overflow_count` are zero. |
+| B6 | Wi-Fi activity must not produce audible recording gaps. |
+| B7 | Segment transitions must not discard, repeat, or reorder audio samples. |
+| B8 | AGC, denoising, filtering, and other DSP must not be added unless the raw board recording shows a need. |
 
----
+### 6.3 Compression
 
-## 7. 用户旅程（端到端示例 · 验收走查脚本）
+| ID | Requirement |
+| --- | --- |
+| C1 | The first working proof uses uncompressed WAV/PCM. |
+| C2 | Lossless compression is allowed later only if it does not interrupt capture and the receiver can decode it. |
+| C3 | Lossy compression is allowed only after listening and downstream-processing tests show no meaningful quality loss. |
+| C4 | Any compression must not delay or drop incoming microphone samples. |
+| C5 | No codec may be added merely to reduce storage before the uncompressed path works. |
 
-> 用两条具体旅程把 §6 的需求串成可演示的样子；它既是说明，也是验收时的走查脚本（每步标注对应需求/边界条款）。
+### 6.4 Segmentation
 
-**旅程一 · 转发文章（轨道 A）**
-1. 用户在微信里把一篇"想看没空看"的长文转发给服务号。〔IN-1 / FR-A1〕
-2. 系统清洗存储该文，提取主题与要点，生成 topic-scoped 信息看板；同一主题可来自多篇文档，一篇文档也可拆成多个主题。〔FR-A2 / FR-A3 / EDGE-8〕
-3. 当天通勤途中（静止、未在对话、非勿扰 = 空闲），设备屏轻量浮出一张主题卡："想了解《XX》吗？"〔FR-A4 / FR-G1〕
-4. 用户**双击**接受主题：系统持久化 `AUDIO_REQUESTED`，按 `PARAM-AUDIO_LEN` 目标时长生成音频；该请求在进程崩溃、设备离线、网络中断后仍可恢复补完。〔FR-A7 / EDGE-6〕
-5. 音频就绪后，系统在另一个空闲且未触达全局节流/日上限的窗口再推一张播放卡："音频好了，现在听？"〔FR-A7 / FR-G2〕
-6. 用户**双击**：耳机开始播音频，手机同时呈现信息看板，用户顺手高亮两句（高亮归用户自己）。〔FR-A5 / RULE-10〕
-7. 确认后屏很快熄灭；用户晚些可在外部 Agent 里经 MCP 接口就该主题继续讨论。〔FR-D2 / AC-4 / FR-A6 / OUT-5 / RULE-6〕
-> 若用户**无视主题卡**：记为 No，卡静默消失、不重复弹。若用户**无视播放卡**：表示"现在不听"，音频候选可在 TTL、全局节流和日上限约束内有限重议。〔EDGE-1 / EDGE-3〕
+| ID | Requirement |
+| --- | --- |
+| D1 | The default full-segment target is nominally 10.000 seconds. Rotation occurs after the first whole admitted capture buffer that reaches or exceeds the target; actual duration is at least 10.000 seconds and less than one capture-buffer duration beyond it, and metadata records the actual duration. |
+| D2 | A segment may end mid-word if no samples are lost and the receiver can join segments in order. |
+| D3 | Segments contain no intentional overlap or duplicated audio. |
+| D4 | Only finalized WAV files with complete metadata may be uploaded. Durability begins at finalization; an active or otherwise unfinished WAV is never upload-eligible. |
+| D5 | Closing one segment and opening the next must not stop I²S microphone capture. |
+| D6 | Stop finalizes and queues the final partial segment when it contains admitted PCM, even when it is shorter than 10 seconds; it contains only buffers admitted under the exact F8 Stop boundary. A zero-data placeholder is not a segment and is removed without entering finalized or pending counts. |
+| D7 | The duration may change to 20 or 30 seconds only if hardware testing proves that 10 seconds causes capture gaps, excessive request overhead, or an uploader backlog on normal Wi-Fi. |
+| D8 | Segment duration remains fixed within a recording session rather than changing dynamically. |
 
-**旅程二 · 开口循环（轨道 B）**
-1. 工作日里用户在不同对话中说出几个开口循环："得跟财务核那笔款""slide 12 要改""提醒供应商报价"。设备 always-on 录音上传。〔IN-2 / FR-B1〕
-2. 系统从转写中抽取这 3 条 action-items，去重归并。〔FR-B2 / EDGE-8〕
-3. 傍晚用户起身离开工位（"关机"触发点），设备屏出一张卡："今天 3 个开口循环，封板到明早第一格？"〔FR-B3〕
-4. 用户**双击**：系统**自动**把 3 条写入用户的任务后端，用户脑子清空、安心下班（全程无人工）。〔FR-B4 / FR-B5〕
-> 若推送那一刻用户正巧开口说话：记为 ABORT，静默中止，仅调整下次择时、不改内容判断。〔EDGE-2〕
+### 6.5 Wi-Fi and uploading
 
----
+| ID | Requirement |
+| --- | --- |
+| E1 | The device uses STA/client mode to join an existing Wi-Fi network; an event-driven initialization model is appropriate even though the linked [Waveshare example](https://docs.waveshare.com/ESP32-ESP-IDF-Tutorials/Wi-Fi) demonstrates SoftAP. |
+| E2 | The device automatically connects to one preconfigured network at boot. |
+| E3 | Start is enabled only after Wi-Fi connects successfully. |
+| E4 | A brief interruption after recording begins does not stop capture; closed segments wait locally. |
+| E5 | One closed segment uploads while the next segment records. |
+| E6 | Upload transport is HTTP POST, not live WebSocket streaming. |
+| E7 | One uploader worker sends segments sequentially in segment order. |
+| E8 | On normal Wi-Fi, every full nominal 10-second segment must receive its matching acknowledgment less than 10 seconds after the segment is finalized. |
+| E9 | Failed uploads or acknowledgment attempts retry with a short delay; the original file remains untouched, the affected segment remains pending, and a visible nonterminal `Upload error` indicator remains until its matching acknowledgment arrives. |
+| E10 | Local HTTP is acceptable for development; any public Internet endpoint must use HTTPS. |
 
-## 8. 行为规则（契约红线 · 冻结条款，开发中不可违背）
+At the initial format, the device produces approximately 640 KB per 10 seconds, so normal sustained upload throughput must exceed roughly 64 KB/s before protocol overhead.
 
-> 这些是定义"产品是什么"的边界。**即使为了 demo 方便也不能破**；破其一，demo 验证的就是另一个产品。每条都给出可检验的判定。
+### 6.6 Storage and failures
 
-- **RULE-1 主动先递、禁止"让用户问"**：系统必须主动递出建议；**禁止**提供搜索框、问答框、"查我的记忆"等任何要求用户主动发起查询的入口。〔判定：产品中不存在用户发起检索的交互。〕
-- **RULE-2 只收 1-bit、不追问、不做对话助理**：一次提议只接受 `Yes/No/ABORT`；**禁止**"有空吗"之类预问、**禁止**多轮追问、**禁止**在设备端做对话式助理（多轮讨论只允许发生在外部 Agent 上）。Track-A 主题提议与播放提议是两次独立的 1-bit 卡，各自等待 idle、各自过全局节流，不在设备端串成预问或会话态。〔判定：设备端不存在多轮会话。〕
-- **RULE-3 阅后即焚、无信息流**：**禁止** feed、红点、未读角标、可下滑历史；屏一次只承载当前一件事，关完即灭。〔判定：界面无历史列表/红点。〕
-- **RULE-4 屏以 time-to-dark 为目标、绝不追求停留时长**：**禁止**任何以"延长用户停留"为目的的机制（自动连播、无限流、诱导停留）。〔判定：无自动播放下一条、无无限滚动。〕
-- **RULE-5 高风险不自动执行、只做低风险可逆动作**：任何对外动作必须在用户 `Yes` **之后**才发生；本 Demo 的履约**仅限**"写入用户自己的任务后端"这类**低风险、可逆**动作；**禁止**任何向他人/商家发起的发送/下单/转账/订位，**禁止**触碰医疗/金融/支付。〔判定：无未经 `Yes` 的对外动作；无对外发送/交易。〕
-- **RULE-6 对外只出加工结果、绝不出原始素材**：任何第三方/MCP 接口**永不**输出原始录音或逐字转写，只输出主题/内容层的加工结果。〔判定：MCP/对外接口的输出中不含原始音频与逐字稿。〕
-- **RULE-7 知情同意 + 只处理本人**：always-on 录音必须有用户**显式知情同意**；尽量只保留用户本人语音；录到的他人语音**不分析、不外传、可删除**；用户可随时停止与删除。〔判定：有同意流程；提供停止与删除能力。〕
-- **RULE-8 不替代手机、不做主屏/启动器**：设备是叠加在既有工具之上的低摩擦层；**禁止**把设备屏做成通用 App 启动器或主屏。〔判定：屏不承载通用 App 网格。〕
-- **RULE-9 去道德化、不说教**：推送话术只"递一个选项"，**禁止**催促、规训、评判（如"你又拖延了""该早睡了"）。〔判定：话术库中无管教/评判式表达。〕
-- **RULE-10 打标自利、非捐赠**：让用户记笔记/高亮是**为用户自己**（可导出、可取用），**禁止**"帮我们改进/帮我们打分"式的利他标注。〔判定：笔记对用户自身可用；无"为我们标注"提示。〕
-- **RULE-11 不以信息加工质量为成败标准**：摘要/音频/看板质量做到"可用"即可；**禁止**把"质量分"当作 demo 成败或核心指标。〔判定：验收指标（§10）中不含"加工质量评分"。〕
-- **RULE-12 轨道 B 只当钩子、不被当护城河**：轨道 B（开口循环）是获客/可行性载体；它跑通**只证明**"链路可行 + 主动递被接受"，**不得**被表述/扩展为产品的差异化或利润中心。〔判定：文档/界面不把开口循环宣称为护城河。〕
+F1-F7 use one ESP-IDF FATFS volume over wear levelling on the existing
+internal-flash `storage` partition. This backend replaces SPIFFS; no second
+device storage backend is added. The existing WAV, metadata-sidecar, ordering,
+checksum, retry, retention, acknowledgment-driven deletion, reboot-recovery,
+and Start-gating contracts remain unchanged. Mount failure must fail visibly
+without automatic formatting. Initial provisioning or deliberate reset is a
+separately authorized destructive operator action, and ordinary `idf.py flash`
+must never overwrite the storage partition.
 
----
+| ID | Requirement |
+| --- | --- |
+| F1 | Durability begins only when a segment is finalized. Each finalized segment remains on the device until the receiver returns its matching acknowledgment; deletion occurs only as acknowledgment-driven cleanup, and Complete waits for that cleanup to succeed. |
+| F2 | Acknowledged local segments are deleted to release storage. |
+| F3 | Pending finalized segments survive reboot and resume uploading after reconnection. |
+| F4 | An unfinished active WAV after sudden power loss is outside the recovery and durability contract. It is never uploaded as-is and may require explicit local cleanup before another session. |
+| F5 | The device never silently overwrites or discards a finalized unuploaded segment. |
+| F6 | If local storage fills, recording stops with a visible error instead of lowering quality or deleting audio. |
+| F7 | The device must buffer at least 60 continuous seconds of Wi-Fi outage while recording; this is a short-outage promise, not hours of offline recording. |
+| F8 | Stop defines an exact PCM-admission boundary: a buffer already admitted to an in-progress recorder write may finish. Once Stop acquires the recorder/session lock, no later buffer is admitted; a buffer already read from I²S but not yet admitted, and every later buffer, is discarded. Low-level I²S may continue to drain outside the stopped session, but discarded PCM is never persisted or transmitted. Pending finalized uploads may continue afterward. |
 
-## 9. 异常与边界情况（必须有明确行为）
+Under F4, reboot recovery may remove an exact-name segment WAV only when both
+the canonical and temporary metadata sidecars are absent, `stat()` succeeds,
+and the file size is exactly zero. Such an entry contains no persisted PCM and
+is an interrupted active placeholder, not a finalized segment. Any nonzero
+bare WAV, failed or ambiguous size check, metadata-bearing artifact, or other
+ambiguous combination must remain preserved and block Start for explicit local
+recovery. This exception is not acknowledgment-driven deletion and does not
+relax F1, F3, or F5.
 
-| 编号 | 情况 | 期望行为 |
-|---|---|---|
-| **EDGE-1** | 用户对 1-bit 推送**无视/超时** | 记为 `No`；主题提议静默消失、不重复弹、不追问；播放提议的 `No/timeout` 表示"现在不听"，可受全局节流、日上限和 TTL 有限重议；按 FR-G3 仅微调后续择时 |
-| **EDGE-2** | 推送瞬间用户**开口说话 / 来电 / 来消息** | 记为 `ABORT`（静默中止）；**只**调"择时"、**不**调"内容偏好"；稍后合适时机可再议 |
-| **EDGE-3** | 一段时间内**找不到空闲窗口** | 宁可**不推送**，也不在热状态打断；候选意图可衰减/过期，不堆积成"待办债"；Track-A `audio_play` 可跨一个业务日边界等待，但仍受候选 TTL 绝对上限约束 |
-| **EDGE-4** | 录音中**混入他人语音** | 按 RULE-7：不分析、不外传、可删除；尽力声纹门控；他人内容不得进入对外输出 |
-| **EDGE-5** | **主题提取/音频生成等外部能力失败或超时** | 该条意图**静默丢弃或排队重试**，**禁止**向用户报错弹窗或要求用户处理；不得阻塞其它链路；主题提取可降级到 internal LLM 产出 topic/board，音频最终失败必须进入 fallback TTS / board-only / discarded 等明确终态 |
-| **EDGE-6** | **网络中断 / 设备离线 / 重连** | 设备本地缓冲，恢复后续传；不得丢失"已确认（Yes）但未完成"的履约，恢复后补完；Track-A 主题接受后必须以 `AUDIO_REQUESTED`/audio job 检查点满足恢复补完 |
-| **EDGE-7** | 抽取出的开口循环为**空**（当天没有可封板项） | 不推送"封板"提议（不为推送而推送） |
-| **EDGE-8** | **重复/近似**意图（同一件事被多次说到） | 去重合并，不重复推送同一件事；Track-A topic 候选生成前也必须做跨文档/近似主题去重 |
-| **EDGE-9** | 用户**撤回同意 / 请求删除数据** | 立即停止采集；按请求删除对应数据；删除须可被用户确认 |
-| **EDGE-10** | 转发内容**无法解析**（格式不支持/抓取失败） | 静默跳过或给用户一条**非打扰式**的可选告知；不得反复打扰、不得阻塞 |
-| **EDGE-11** | 用户**长时间未交互 / 屏意外常亮** | 屏按 time-to-dark 自动熄灭；不得停留 |
+### 6.7 Device interface
 
----
+| ID | Requirement |
+| --- | --- |
+| G1 | The interface exposes only Start and Stop controls. |
+| G2 | The Play control and device-local playback are excluded. |
+| G3 | The screen clearly identifies Wi-Fi as Connecting, Connected, or Offline. |
+| G4 | The screen clearly shows Recording while capture is active. |
+| G5 | The screen shows uploaded and pending segment counts. A retryable upload or acknowledgment failure raises the E9 `Upload error` indicator without ending capture or changing Start/Complete gating. |
+| G6 | After Stop, the screen shows `Stopped · uploading N` while any finalized segment awaits a matching acknowledgment. When the pending acknowledgment count is zero but cleanup artifacts or reservations remain, it shows `Stopped · finalizing`; it advances to G7 Complete only after cleanup succeeds. |
+| G7 | The screen shows Complete only after every finalized segment has received its matching acknowledgment, acknowledgment-driven cleanup has succeeded, and no segment WAV, metadata sidecar, temporary sidecar, or upload/cleanup reservation remains. |
+| G8 | During recording, the display may sleep after its current timeout while recording and upload continue; double-tap wakes it without starting, stopping, or otherwise changing the session. |
+| G9 | Start is unavailable until the prior session reaches the G7 Complete state; after that, a second recording session may start. |
 
-## 10. 成功标准与验收（可度量）
+### 6.8 Receiver
 
-> Demo 被判为"成功验证了可行性"，须**同时**满足以下，且阈值数值见 §11（PARAM-*），可在不改本契约结构的前提下校准。
+| ID | Requirement |
+| --- | --- |
+| H1 | The repository includes only the minimal receiver needed to prove device uploads. |
+| H2 | Each Start creates a unique session/run ID. |
+| H3 | Segments are numbered from 1 and stored under their run ID. |
+| H4 | Before acknowledging a segment, the receiver validates its checksum and the current device's canonical PCM WAV structure, including exact RIFF/data/request-body length agreement, internally consistent format fields, and the complete readable frame payload. A truncated or structurally inconsistent body is rejected without creating receiver artifacts. |
+| H5 | Duplicate upload attempts must not create duplicate audio artifacts. |
+| H6 | The receiver preserves format, index, run ID, duration, and checksum metadata for later processing. |
+| H7 | The receiver does not transcribe, analyze, or concatenate audio during this demo. |
+| H8 | A dashboard, accounts, database, Redis, and production infrastructure are not required. |
+| H9 | The proof supports one device at a time; multi-device scaling is excluded. |
 
-- **AC-1 链路贯通**：轨道 A、轨道 B 各至少一条意图**端到端跑通**。轨道 A 判定为「接收 → 主题/看板 → 主题推送 → 接受 → `AUDIO_REQUESTED` → 音频就绪 → 播放推送 → 播放」；Track-A `AUDIO_REQUESTED` 崩溃恢复补完计入 EDGE-6 recovery。轨道 B 因两端自动，贯通率应 ≥ `PARAM-LINK_THROUGH`。
-- **AC-2 主动递被接受**：真人小测中，空闲主动推送的"双击/不反感"比例 ≥ `PARAM-ACCEPT_TARGET`；Track-A 主题提议、Track-A 播放提议与 Track-B 封板提议都进入主分母，并按 `push_kind` 分层展示。
-- **AC-3 契约零破例**：§8 的 12 条 RULE 在整个 demo 期间**零违背**（尤其 RULE-5 不自动执行、RULE-6 不外泄原文、RULE-9 不说教、RULE-12 不把轨道 B 当护城河）。
-- **AC-4 屏纪律**：典型 1-bit 交互的 time-to-dark ≤ `PARAM-TTD`；无信息流/红点/历史（FR-D2/D3）。
-- **AC-5 技术债已记账**：§12 的每项妥协都在实现中**显式标注**，未被当作"已实现的最终方案"。
+### 6.9 Configuration, privacy, and security
 
-> **不作为验收指标**：摘要/音频/看板的质量分、界面美观度（见 RULE-11）。
+| ID | Requirement |
+| --- | --- |
+| I1 | Wi-Fi credentials and the upload endpoint are configured locally through ESP-IDF settings. |
+| I2 | On-device Wi-Fi selection or provisioning is not required. |
+| I3 | Credentials and tokens remain ignored by Git and never appear in logs. |
+| I4 | A simple demo collection token is sufficient; user accounts and production authentication are excluded. |
+| I5 | Start is explicit consent to record, and Stop ends session recording completely at the exact PCM-admission boundary in F8. Any low-level I²S drain outside that session is discarded and is not recording. |
+| I6 | `Recording` is clearly visible whenever the display is awake; no new always-on indicator is required while it sleeps. |
+| I7 | Raw audio may be uploaded to the selected receiver for this proof. |
+| I8 | Receiver audio retention and deletion may be handled manually during the demo. |
 
----
+Under I3, the log boundary includes application-owned records and ESP-IDF
+component records. Firmware continues to read the configured station SSID from
+local ESP-IDF settings and pass it to ESP-IDF for station connection, but no
+firmware log may print its value. A station-start log may report startup without
+identifying the configured network. Before `esp_wifi_init()`, firmware must set
+`ESP_LOG_NONE` for the exact ESP-IDF `wifi` tag so no binary-driver severity can
+render the configured SSID. ESP-IDF log version 1 and dynamic per-tag log
+control must remain enabled for this rule. This intentionally suppresses every
+diagnostic from that exact tag while retaining application-owned `wifi_manager`
+connection, reconnect, and error records and leaving every other tag unchanged.
+It does not change Wi-Fi configuration, connection, reconnect, or upload
+behavior.
 
-## 11. 约束条件（给定前提 + 可调参数）
+### 6.10 Hardware and power
 
-### 11.1 固定约束（design 与实现必须接受为前提）
-- **CON-1 硬件给定**：设备侧使用现成 **ESP32-S3 + 1.75″ AMOLED 开发板**（承担"实时录音上传"与"1-bit 推送+双击确认"）；音频经**现成蓝牙耳机**；深读看板在**用户手机**。本轮不引入其它自研硬件。
-- **CON-2 采集入口给定**：轨道 A 的"原位捕获"必须经**微信服务号**通道（须遵守其合规与文件类型限制；不得使用个人号自动化等封号灰区手段）。
-- **CON-3 外部能力可用但可热插拔**：主题提取/音频生成等可直接使用现成第三方能力（如 NotebookLM）；但**禁止**把它写死为不可替换的核心（见 DEBT）。
-- **CON-4 对外接口形态**：续聊能力必须以 **MCP** 形态对外（OUT-5），并受 RULE-6 约束。
-- **CON-5 隐私笼子（录音上传的前提，缺一不可）**：① 显式知情同意；② 尽量只录本人、他人语音不分析不外传可删除；③ demo 数据隔离存储、用户可一键删除、demo 结束即清理；④ 对外只出加工结果不出原始素材；⑤ "原文上云"仅限 demo 阶段（见 DEBT-1）。
+| ID | Requirement |
+| --- | --- |
+| J1 | The device may remain USB-powered during the demonstration. |
+| J2 | Battery-life optimization is outside this proof. |
+| J3 | Bluetooth headphones and speaker playback are outside this proof. |
+| J4 | Microphone capture, Wi-Fi, and concurrent upload must be tested on the physical board, not only through software tests. |
+| J5 | Memory and power are optimized only if measurements show they prevent the core loop from working. |
 
-### 11.2 可调参数（仅数值可改，改数值不算改契约）
-| 参数 | 含义 | 默认值（待真人小测校准） |
-|---|---|---|
-| **PARAM-RESP_TIMEOUT** | 1-bit 等待用户操作的超时（超时即记 `No`） | 20 秒 |
-| **PARAM-COOLDOWN** | 两次主动推送的最小间隔 | ≥ 60 分钟 |
-| **PARAM-DAILY_CAP** | 每日主动推送次数上限 | ≤ 6 次 |
-| **PARAM-IDLE_HOLD** | 判定"空闲"所需的持续静止/无对话时长 | ≥ 60 秒 |
-| **PARAM-TTD** | 一次 1-bit 交互的 time-to-dark 上限 | ≤ 10 秒 |
-| **PARAM-AUDIO_LEN** | 轨道 A 音频生成目标时长 | 12 分钟（合法区间 5–20 分钟；demo 目标 10–15 分钟） |
-| **PARAM-LINK_THROUGH** | 链路贯通率目标 | ≥ 95% |
-| **PARAM-ACCEPT_TARGET** | 主动递接受率目标 | ≥ 50% |
+Under J5, one controlled Wi-Fi power-save experiment is permitted for the
+measured associated-link upload stalls: compare the ESP-IDF default
+`WIFI_PS_MIN_MODEM` against explicit `WIFI_PS_NONE` as the sole firmware
+variable, using USB power with the board, access point, receiver, endpoint,
+placement, and target duration held fixed. The experiment does not authorize
+network reconfiguration or a storage erase. `WIFI_PS_NONE` is not part of the
+accepted demo behavior unless the physical A/B evidence supports promotion.
 
----
+The August 10 comparison completed without supporting that promotion. Explicit
+`WIFI_PS_NONE` still failed E8 for 10 of 183 full segments and still exceeded
+K6's pending limit with a peak of 3. It is therefore not accepted demo
+behavior; the required firmware continues to use ESP-IDF's default station
+power-save behavior. This result does not relax E8, K6, or any other acceptance
+condition.
 
-## 12. 技术债声明（本 Demo 故意欠下；design/实现须知其为"临时"）
+Under E8 and E9, HTTP connect, transport-poll, read, and write operations use a
+5-second no-progress timeout. This is not a whole-request deadline: a request
+making partial progress may take longer. For each selected segment, its first
+detected transport no-progress timeout while Wi-Fi still reports Connected is
+retried after 1 second. Repeated timeouts, other retryable failures, and offline
+states use the existing 5-second delay. The single uploader must close the
+failed client and retry the same durable lowest-index WAV with the same
+run/index/content identity; it must revalidate and reload the file, retain it
+through failure, preserve ordered delivery and idempotence, and delete it only
+after a matching acknowledgment. This bounded retry policy does not relax E8's
+finalize-to-acknowledgment limit.
 
-- **DEBT-1 原文/音频上云**：本轮以"实时录音上传 + 云端处理原文"替代"端侧编码 + 密文存储 + 只吐裁决"的目标隐私架构。仅限 demo，受 CON-5 约束；进入真实产品前须偿还为端侧方案。
-- **DEBT-2 依赖第三方加工能力**（如 NotebookLM）：仅作"借引擎跑通链路"，须保持可替换。
-- **DEBT-3 空闲识别为近似实现**：本轮可用启发式（时段/静止/无对话）近似"空闲"，非真实端侧空闲质量模型。
-- **DEBT-4 偏好/个性化为极简**：本轮只做到"择时变准"，不做真实偏好图谱与"越用越懂品味"。
-- **DEBT-5 护城河场景不在本轮**：带 take-rate 的品味分发（如"替你把人情/犒劳花出去"）整轮不做，留待后续阶段。
-- **DEBT-6 MCP 暴露粒度**：本轮对外暴露的是主题/内容层（受 RULE-6 约束），尚非"只吐偏好裁决"的最终形态。
+## 7. End-to-end demo journey
 
----
+1. The device boots, joins the preconfigured Wi-Fi network, and becomes Ready.
+2. The user presses Start, creating a unique run and beginning microphone capture.
+3. The device records a short WAV, finalizes it and its metadata, queues it, and immediately continues capture into the next WAV.
+4. The single uploader sends finalized files in order while capture continues.
+5. A matching acknowledgment starts local cleanup; Complete remains unavailable until that cleanup succeeds and no segment artifact or reservation remains.
+6. If Wi-Fi briefly drops, capture continues and pending files wait locally; upload resumes after reconnection.
+7. The user presses Stop; an already-admitted recorder write may finish and later PCM is discarded under F8. If admitted PCM exists in the active WAV, the resulting nonempty final partial is finalized and queued; otherwise the zero-data placeholder is removed under D6.
+8. The display reports `Stopped · uploading N` while acknowledgments remain,
+   `Stopped · finalizing` after the final matching acknowledgment while cleanup
+   remains, and Complete only when no segment artifact or reservation is left.
 
-## 13. `design.md` 应当回答的问题（便于据本 spec 直接推进设计，不需额外信息）
+A 65-second run is the quick smoke test: it should produce six nominal full
+WAV files and one final partial WAV. Final acceptance uses a primary
+normal-Wi-Fi run for K1-K7 and K9, a separate secondary outage run for K8, and
+any additional targeted evidence required by A-J. Neither run alone declares
+the demo complete.
 
-> 以下是 design 阶段要解决的"怎么做"。本 spec 已给出全部"做什么/约束"，design 只需在不违反 §8 与 §11 的前提下作答：
+## 8. Frozen behavioral invariants
 
-1. **端到端架构与数据流**：设备 ↔ 微信服务号 ↔ 云端 ↔ 外部能力 ↔ MCP 的整体结构与各段数据流。
-2. **设备侧固件**：录音采集与上传、1-bit 卡的显示/双击/超时/打断、屏的 time-to-dark 实现。
-3. **云端处理管线**：文档清洗/转格式/存储；主题提取；音频对话与信息看板生成；失败重试与丢弃策略（满足 EDGE-5）。
-4. **开口循环抽取**：从转写中抽取 action-items 的方法、去重合并（满足 FR-B2、EDGE-8）。
-5. **空闲识别与触发**：如何用 IN-4 判定 idle 与"起身离开/关机"触发点（满足 FR-G1、FR-B3、EDGE-3）。
-6. **任务后端写入**：封板写入哪个后端、字段与幂等（满足 FR-B4、EDGE-6）。
-7. **反馈回写与择时调整**：`Yes/No/ABORT` 如何回写、如何只调择时不调内容（满足 FR-G3、EDGE-2）。
-8. **MCP 接口设计**：暴露什么、如何确保不泄露原文（满足 OUT-5、RULE-6）。
-9. **隐私实现**：同意流程、声纹门控、数据隔离与删除、限期清理（满足 RULE-7、CON-5、EDGE-9）。
-10. **关键参数落位**：§11 各 PARAM 的取值与可配置方式。
-11. **可观测性**：如何采集 §10 的验收指标（链路贯通率、接受率、time-to-dark、契约破例监测）。
+The normative rows in Section 6 and the measurable checks in Section 10 are frozen for v1. A behavior change must first be agreed in the whiteboard and then promoted into this document. Implementation convenience, a successful build, or an existing code path does not override the contract.
 
----
+## 9. Failure and edge-case behavior
 
-> **来源（背景，非必读）**：本 spec 由本项目调研系列的《09 Demo 阶段 MVP 方案与契约》收敛而来，其约束源自《01 需求契约》《07 产品PRD与契约校验》。**实现本 Demo 无需阅读这些文档**——本 spec 已自包含。
+- **Wi-Fi absent at boot:** the device remains visibly unable to start a session until connection succeeds.
+- **Transient upload failure:** the uploader retains the closed file, waits briefly, retries without taking capture out of its active state, and keeps the nonterminal `Upload error` indicator visible until the affected segment receives its matching acknowledgment.
+- **Short outage:** the device buffers at least 60 continuous seconds while recording; pending files accumulate locally and drain in order after reconnection.
+- **Storage exhaustion:** capture ends visibly; audio quality is never reduced and older pending audio is never sacrificed to keep recording.
+- **Stop between boundaries:** an already-admitted in-progress recorder write may finish; after Stop acquires the recorder/session lock, read-but-not-admitted and later PCM is discarded and never persisted or transmitted. The admitted PCM is finalized as a shorter WAV before upload work completes.
+- **Repeated request:** the receiver treats an identical retry idempotently and does not create a second artifact.
+- **Truncated or structurally inconsistent WAV:** even when the checksum matches the received bytes, the receiver rejects the request before creating a run directory, audio artifact, summary, or acknowledgment.
+- **Reboot:** finalized pending files are recoverable; the file that was open at sudden power loss is outside recovery, is never uploaded as-is, and may require explicit local cleanup.
+- **Display sleep:** capture and upload state continue independently of whether the screen is awake.
+- **Acknowledgment cleanup failure:** the screen remains `Stopped · finalizing`; the session is not Complete and Start remains unavailable until cleanup succeeds and no WAV, sidecar, temporary sidecar, or reservation remains.
+- **Next session:** Start remains unavailable until the prior session is Complete, so it cannot create naming or storage collisions with prior-session artifacts.
+
+## 10. Measurable acceptance criteria
+
+Every row below must pass, but K1-K9 are not sufficient by themselves. The
+proof is complete only when every normative A-J requirement in Section 6 is
+also satisfied with its applicable evidence.
+
+| ID | Acceptance criterion |
+| --- | --- |
+| K1 | The primary proof records for at least two continuous minutes. |
+| K2 | With nominal 10-second segments, let `T` be the terminal `finalized` value in the same-run `session_event=stopped` record and require `T >= 1`. Same-run finalized events and receiver artifacts plus `summary.json` must each contain exactly the indexes `1..T`, with no missing or duplicate index. |
+| K3 | The absolute difference between the summed receiver WAV PCM duration and `session_duration_ms` is at most 1,000 ms. The device measures that monotonic duration from immediately after the first active WAV opens successfully through the Stop timestamp captured immediately after Stop acquires the recorder/session lock and before finalization begins. |
+| K4 | Listening across every segment boundary reveals no obvious gap, corruption, or repeated audio. |
+| K5 | Recording remains active while uploads occur. |
+| K6 | During the normal-Wi-Fi run, derive the same-run `pending_count` from timestamped finalize and matching-ACK events as `finalized_count - matching_acked_count`; it never exceeds 2 and reaches zero within 15 seconds after Stop. |
+| K7 | On normal Wi-Fi, exercise final-partial timing by pressing Stop after at least one buffer has entered the new segment and before its full boundary. That nonempty final partial segment must receive its matching acknowledgment within 15 seconds after the Stop boundary. |
+| K8 | A secondary run starts with zero pending segment artifacts or reservations. While recording and with the same-run `pending_count` at zero, disconnect Wi-Fi for 60 continuous seconds and confirm recording continues. After reconnection, `pending_count` must reach zero within 60 seconds while capture continues. |
+| K9 | During recording, let the screen sleep, wake it with a double-tap, and confirm that it still shows Recording with correct upload counts. |
+
+At the initial format, K8 requires roughly **128 KB/s before protocol
+overhead**, about twice the real-time PCM production rate: the uploader must
+clear the 60-second backlog while another 60 seconds of audio is finalized.
+This catch-up check is intentionally stronger than E8's normal-Wi-Fi
+close-to-acknowledgment requirement.
+
+The acceptance set intentionally contains only measurable end-to-end demo
+checks and does not replace the normative requirements in Section 6. Multi-hour
+and all-day endurance testing is not required before accepting this proof. Once
+every normative A-J requirement is satisfied and K1-K9 pass with the required
+physical-board evidence, feature work stops and the device-to-cloud proof is
+declared complete.
+
+## 11. Fixed constraints and parameters
+
+| Parameter | Contract value |
+| --- | --- |
+| Hardware | ESP32-S3-Touch-AMOLED-1.75C only |
+| Session boundary | Explicit Start through explicit Stop |
+| Initial audio | 16 kHz, 16-bit, two-channel PCM in WAV |
+| Segment duration | Nominal 10.000-second target, whole-buffer-aligned and fixed during a run; actual duration is recorded in metadata |
+| Transport | Sequential HTTP POST of closed files |
+| Upload concurrency | One uploader worker |
+| Receiver | One minimal FastAPI service and local artifact storage |
+| Network | One preconfigured Wi-Fi network in STA/client mode |
+| Device storage | One wear-levelled FATFS volume on the internal-flash `storage` partition |
+| Offline promise | At least 60 continuous seconds while recording |
+| Development security | Same-LAN HTTP plus a simple demo collection token |
+| Power | USB power is acceptable |
+
+The duration and channel count are adjustable only through the specific board-test conditions defined in the normative requirements. No adaptive behavior is authorized during a session.
+
+## 12. Intentional demo limitations
+
+- The same-LAN URL, simple token, and manual retention are acceptable only for this proof.
+- Only one board and one device at a time are supported.
+- Local storage buffers at least 60 continuous seconds of outage while recording, not prolonged offline capture.
+- Sudden power-loss recovery covers finalized files, not the file active at failure; an unfinished active WAV is never uploaded as-is.
+- There is no provisioning flow, production identity, encryption requirement for local HTTP, database, dashboard, or operational control plane.
+- Software tests and compilation reduce implementation risk but do not substitute for the physical-board acceptance run.
+
+These are deliberate scope limits, not invitations to add production architecture.
+
+## 13. Questions answered by the design
+
+[`design.md`](design.md) must answer only the implementation questions needed by this contract:
+
+- Which firmware states and transitions produce the required UI behavior?
+- How does capture cross a file boundary without losing samples?
+- How are finalized files persisted, ordered, retried, acknowledged, and cleaned up before Complete?
+- What exact HTTP headers and acknowledgment fields form the device/receiver contract?
+- How does the receiver validate a request and lay out its artifacts?
+- How are capture, upload, display, and storage work prioritized?
+- How does reboot recovery distinguish finalized pending files from an unfinished active file that must never be uploaded as-is?
+- Which behaviors are implemented, partial, or still unverified on physical hardware?
+
+The design may choose the smallest mechanism that answers these questions, but it may not expand the product scope or weaken this specification.

@@ -1,15 +1,15 @@
-set(LV_DEMO_DIR ../managed_components/lvgl__lvgl/demos)
-file(GLOB_RECURSE LV_DEMOS_SOURCES ${LV_DEMO_DIR}/*.c)
-
 idf_component_register(
-    SRCS main.c ${LV_DEMOS_SOURCES}
-    INCLUDE_DIRS . ${LV_DEMO_DIR}
-    PRIV_REQUIRES spiffs esp_driver_sdmmc esp32_s3_touch_amoled_1_75c bsp_extra)
+    SRCS main.c runtime_config.c wifi_manager.c audio_segment_recorder.c
+    INCLUDE_DIRS .
+    PRIV_REQUIRES fatfs wear_levelling esp_driver_sdmmc esp_wifi esp_netif esp_event esp_timer nvs_flash esp_http_client mbedtls json esp_app_format esp32_s3_touch_amoled_1_75c bsp_extra lvgl__lvgl)
 
-idf_component_get_property(LVGL_LIB lvgl__lvgl COMPONENT_LIB)
-target_compile_options(
-    ${LVGL_LIB} 
-    PRIVATE
-        -DLV_LVGL_H_INCLUDE_SIMPLE
-        -DLV_USE_DEMO_MUSIC
-)
+set(empty_storage_image_dir "${CMAKE_CURRENT_BINARY_DIR}/empty-storage")
+add_custom_target(prepare_empty_storage_image_dir
+    COMMAND "${CMAKE_COMMAND}" -E remove_directory "${empty_storage_image_dir}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${empty_storage_image_dir}"
+    COMMENT "Preparing empty FATFS source directory")
+
+# Operator-only provisioning/reset target. Intentionally omit FLASH_IN_PROJECT so
+# ordinary `idf.py flash` never overwrites pending audio in the storage partition.
+fatfs_create_spiflash_image(storage "${empty_storage_image_dir}")
+add_dependencies(fatfs_storage_bin prepare_empty_storage_image_dir)

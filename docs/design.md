@@ -1,1059 +1,2395 @@
-# Demo Design · Always-on 可穿戴硬件 ·「开口循环 + 转发文章」全链路实现设计
+# ESP32 Device-to-Cloud Audio Demo Design
 
-> **本文是什么**：本 Demo 的**工程实现设计（design）**。它回答 `spec.md` §13 提出的全部 11 个「怎么做」：架构与数据流、模块拆分、状态机、关键接口、数据模型、为什么选 A 不选 B、性能/扩展/可靠性、风险与 trade-off。
-> **与 spec 的关系**：`spec.md` 是**冻结的需求契约**（做什么/红线/验收）；本文只在**不违反** spec §8（12 条 RULE）、§11（CON/PARAM）的前提下作答。凡本文与 spec 冲突，以 spec 为准。
-> **可信度声明**：本设计经过一轮多智能体子系统设计 + **对抗式契约审计**（针对全部 12 RULE / CON-5 / 11 条 EDGE 逐条红队），审计发现的 18 项 blocker/major 跨切片违约已收敛为单一设计立场（见 §A）。**核心方法论：把分散的概率性守卫，收敛为「单一权威点 + 结构性强制 + 失败关闭(fail-closed)」。**
-> **锁定技术决策**：任务后端 = **Notion**；云端栈 = **Python + FastAPI(async) + arq**；设备 = **真实 ESP32-S3 固件 ∥ 协议兼容软件模拟器（同一协议）**；轨道 A 音频 = **NotebookLM（经开源库 `notebooklm-py`）**，封装在可热插拔 Provider 抽象之后。
-> **状态**：Design v1 · **日期**：2026-06-22
+> **Status:** v1 · Partially implemented
+> **Date:** 2026-08-06
+> **Role:** This document describes how the agreed demo contract in
+> [spec.md](spec.md) is or will be implemented. It does not redefine that
+> contract. Proposed changes are agreed first in [idea.md](idea.md), promoted
+> into the spec, and only then reflected here.
 
----
+This design is intentionally small. It describes one board, one audio format,
+one upload protocol, one uploader worker, and one filesystem-backed receiver.
+It is not a production-cloud design.
 
-## §0 设计思路 · 原则 · 接缝契约
+## Status vocabulary
 
-### 0.1 设计思路（6 条核心理念）
+| Label | Meaning |
+| --- | --- |
+| **Required design** | Behavior required by the agreed spec, whether or not the current code provides it. |
+| **Implemented** | Present in the current source and covered by compilation, static inspection, or receiver tests. |
+| **Partial** | Supporting code exists, but the complete required behavior is missing. |
+| **Unverified** | Correctness depends on running the physical board and has no recorded acceptance evidence yet. |
 
-1. **主动先递，禁止「让用户问」**（RULE-1 / FR-A4 / FR-A7 / FR-B3）。系统灵魂是云端在 idle 命中那一刻把卡推下去，而非任何检索/问答入口。这条理念向下决定了：传输选 WSS 长连（云端可主动下发）、MCP 续聊实现为「系统在 Yes 后递出的延续句柄」而非「用户枚举/检索记忆」。
-2. **1-bit 极简 + 阅后即焚**（RULE-2/3/4/8）。设备被刻意压成「采集 + 1-bit + 熄屏」的哑终端；红线靠「**能力不存在**」保证——协议层无第四态、无 feed/红点/历史/launcher 字段、无连播消息类型，`time-to-dark` 是屏幕的唯一目标。
-3. **对外只出加工结果，原始素材永不出端**（RULE-6 / CON-5④ / OUT-5）。这是零破例红线，靠**单一物理出境瓶颈 + 数据分级 + 失败关闭**三层强制，而非每切片各写一份概率过滤器。
-4. **外部能力可热插拔，技术债显式记账**（CON-3 / DEBT-1..6 / AC-5）。NotebookLM/STT/LLM/声纹/Notion 全部封装在 Provider 抽象之后；每条妥协在运行期可见（DebtRegistry + 事件 + 数据标记），不被当作最终方案。
-5. **隐私笼子前移到源头**（RULE-7 / CON-5 / EDGE-4/9）。同意是采集的唯一前置凭证；声纹门控置于 **STT 之前**；他人/未知语音不分析、不外传、限期清理；删除可被用户确认（含第三方副本状态）。
-6. **克制优先于覆盖**（FR-G1/G2 / EDGE-3/5/7 / RULE-11）。宁可不推也不在热状态打扰；外部能力失败静默重试/丢弃、绝不报错弹窗；空候选不推；候选可衰减过期，不堆积成「待办债」；质量不进关键路径、不作成败标准。
+`Implemented / Unverified` is a permitted handoff status for software-complete
+work when every gate that was run passes and every unrun applicable gate is
+named. Partial work remains `Partial / Unverified` as applicable. Neither is a
+`Verified` or `Complete` claim.
 
-### 0.2 设计原则（10 条工程原则，绑定 spec ID）
+## 1. Demo guardrails and principles
 
-| # | 原则 | 绑定 |
-|---|---|---|
-| P1 | **单一权威点**：每条跨切片不变量只有一个执行点（见 §0.3） | RULE-6 / AC-2 / AC-3 |
-| P2 | **结构性守约 > 运行期校验**：能用类型/DB 权限/协议白名单/「能力不存在」杜绝的，绝不降级为概率过滤器 | RULE-1/2/3/4/6/8 |
-| P3 | **失败关闭（fail-closed）**：任何 `track/content_class/speaker_label` 缺失或未知的对象，在出境点一律 DENY | RULE-6 / EDGE-4 |
-| P4 | **Yes 前零对外动作**：任何 `FULFILL_STARTED` 必须可回指同 `intent_id` 的 `FEEDBACK_YES`，且动作 ∈ 低风险白名单 `{notion.write}` | RULE-5 / EDGE-6 |
-| P5 | **同意派生凭证是采集唯一授权**：`collection_token` 是上传音频的唯一凭据；设备自报 `consent:true` 仅为遥测 | RULE-7 / CON-5① |
-| P6 | **声纹门控在 STT 之前**：仅 SELF 段进入转写/抽取/出境；foreign/uncertain 直接隔离不转写 | EDGE-4 / RULE-7 |
-| P7 | **节流与单卡是全局串行约束**：per-user 单写者锁，一窗口至多一张卡；契约方向性上/下限在参数校验层不可突破 | FR-D1 / FR-G2 |
-| P8 | **候选可衰减、Yes 后持久**：READY 候选 TTL 衰减过期；ACCEPTED 是持久检查点，至少一次幂等补完 | EDGE-3 / EDGE-6 |
-| P9 | **话术来自受控话术库**：卡片措辞优先用审定 slot-filled 模板；禁词分类器仅作回归护栏 | RULE-9 |
-| P10 | **技术债运行期可见**：每条 DEBT 至少一个在线 `surfaced_by` 机制 + CI 对账 | AC-5 / DEBT-* |
+1. Audio capture between Start and Stop is the highest-priority behavior.
+2. Only a closed WAV segment may cross the network boundary.
+3. Upload failures are isolated from capture while local storage remains.
+4. An acknowledged segment may be deleted; an unacknowledged closed segment
+   may not be silently deleted or overwritten.
+5. The simplest path that proves the contract wins. There is no WebSocket
+   transport, codec, playback path, database, Redis, account system,
+   dashboard, distributed queue, or production platform.
+6. Build and unit-test success are software evidence, not physical-demo
+   acceptance.
 
-### 0.3 接缝契约（跨切片不变量 · single source of truth）
+The only supported device is the ESP32-S3-Touch-AMOLED-1.75C. The fixed first
+proof format is 16 kHz, 16-bit, two-channel PCM in WAV containers, divided into
+nominal 10-second segments. Any future format, codec, DSP, or duration change
+must first satisfy the gates in the spec.
 
-> 子系统独立设计时最容易出现「各写一套」的隐患（审计实证：曾出现 3 套不一致的出境守卫、2 套互相矛盾的声纹阈值、2 套 AC-2 公式）。本节钉死每条跨切片不变量的**唯一执行点**，所有子系统必须引用它，不得各自实现。
-
-| 不变量 | 唯一执行点 | 说明 |
-|---|---|---|
-| **第三方出境** | `egress_to_external()`（§11） | NotebookLM/MCP/Notion 全部第三方出站只经此一函数；统一字段契约 `{track, content_class, speaker_label}`，fail-closed。底座=DB CHECK + MCP 只读角色物理隔离 |
-| **声纹阈值** | `PARAM-VP_TAU_SELF / VP_TAU_FOREIGN`（§10 ParamStore） | 唯一一对阈值，self 偏高（保守）；§4/§9 只消费不自定义 |
-| **超时 NO** | 设备上报为准（§2） | 云端 `schedule_timeout` 仅在该 `correlation_id` 无任何反馈时合成 NO |
-| **AC-2 主动递接受度口径** | `MetricsEngine`（§11） | 同时计算 `yes_rate`、`non_annoyed_rate`、`composite_acceptance`；ABORT 剔除分母；§6 只发原始 feedback 事件 |
-| **采集授权凭证** | `collection_token`（§9 签发） | 上传音频的唯一凭据；设备自报 consent 降为遥测 |
-| **条目幂等键** | `user_id + action_item_id + business_day`（§7） | 独立于 `seal_batch_id`，使 ABORT→重弹→Yes 不重写同一 action-item |
-| **业务日边界** | 本地 **04:00**（全系统统一） | §4 抽取、§5 DAILY_CAP 归零、§7 Notion `day_bucket` 一致取此定义 |
-| **候选衰减参数** | ParamStore 单源（§10） | `CAND_TTL / DECAY_HALFLIFE / WEIGHT_FLOOR` 唯一定义，单一过期判定点 |
-| **话术库** | §11 话术资产（审定模板 + 完整禁词词典） | §3 钩子、§5/§6 卡文案均取用；禁词分类器为回归护栏 |
-
-### 0.4 Demo 分层：必做 / 可降级 / 目标态
-
-> 面向长时间自动化生成代码的 harness 规则：agent 只能把“Demo 必做”当作当前实现承诺；“可降级实现”必须带事件/债务标记；“目标态”不得被误实现为 M0/M1 的阻塞项。这样既保留围栏，又避免过度工程化拖垮 Demo。
-
-| 层级 | 当前含义 | 对实现的约束 |
-|---|---|---|
-| **Demo 必做** | spec 红线、两条旅程、1-bit 设备协议、唯一出境点、同意/停采/删除确认、Notion 幂等封板、MetricsEngine AC 口径、H1-H5/HT1-HT3 harness | 必须在 M0-M3 里以代码、测试或脚本门禁落地；不得用“后续再补”绕过 |
-| **Demo 可降级实现** | 启发式 idle、假 Provider、NotebookLM/TTS/看板-only 降级、模拟器替代真机、简化删除 FSM、单密钥 + tenant 标签隔离 | 可用于达成 Demo，但必须 emit `DEBT_EXERCISED` 或在 DebtRegistry/事件中可见；不得宣称为真实产品完成态 |
-| **目标态技术债** | 端侧隐私裁决、per-tenant DEK、strict RLS、完整 OpenTelemetry、真实偏好图谱、per-unit 独立发布体系 | 仅作为偿债方向记录；除非 task.md 明确列为本轮任务，否则不进入当前实现范围 |
-
----
-
-## §1 端到端架构与数据流 · 部署拓扑
-
-> 回答 spec §13 #1。本节是系统骨架，为 §2–§11 锁定组件边界、统一候选状态机、设备↔云协议、信任边界双闸、部署拓扑。
-
-### 1.1 总体方案
-
-整个系统是一条**事件驱动的「采集—理解—择时—1bit—履约」管线 + 中央 Orchestrator**。两条轨道（A 转发文章 / B 开口循环）的「候选提议」汇入**同一个 Orchestrator**，由它在**只在 idle（FR-G1）、受节流约束（FR-G2）**下决定**推哪条、何时推、推不推**，经设备 1-bit 卡收口（IN-3），Yes 之后才触发履约（RULE-5）。
-
-选**事件驱动 + 异步 worker** 而非「同步请求-响应」的根因：两条主链路都是**长耗时、可失败、不可阻塞用户**的（NotebookLM 生成音频数十秒~分钟、STT 持续在跑、空闲窗口可能等数小时）。EDGE-5 明确要求「外部失败 → 静默丢弃或排队重试，禁止报错弹窗、不阻塞其它链路」——这天然是「任务队列 + 状态机」模型。
-
-### 1.2 分层架构
-
-```
-┌──────────────── L0 设备层 (CON-1) ─────────────────────────────────────┐
-│  ESP32-S3 固件 (real)  ∥  软件模拟器 (web/phone)  —— 同一 Device Protocol│
-│  职责: always-on 录音上传(IN-2) / 1-bit 单卡+双击+超时+ABORT(IN-3,OUT-1) │
-│        / 上报情境信号(IN-4) / time-to-dark(FR-D2) / 离线缓冲补传(EDGE-6)  │
-└──────────────┬──────────────────────────────────────┬───────────────────┘
-       WSS(主)+BLE(备)                          微信服务号(CON-2, IN-1)
-               │                                       │
-┌──────────────▼───────────┐              ┌────────────▼──────────────────┐
-│ L1 Device Gateway         │              │ L1 WeChat Adapter              │
-│  设备长连/鉴权/音频入口/卡 │              │  服务号回调, Track-A 原位捕获   │
-└──────────────┬───────────┘              └────────────┬──────────────────┘
-   音频/情境/反馈 │                                文章/PDF/文本 │
-┌──────────────▼─────────────────────────────────────────▼──────────────────┐
-│ L2 应用/编排层 (FastAPI async + arq workers)                               │
-│  Ingestion · Privacy Cage(同意/声纹门控/隔离/删除)                          │
-│  Understanding Pipeline:                                                   │
-│    ├ Track-A: fetch→clean→topic/board→topic offer→按需音频→audio offer     │
-│    └ Track-B: VP门控→STT→抽取→去重→候选缓冲                  (永不出境)     │
-│  ★ Orchestrator(单写者): idle FSM + 触发 + 节流 + 择时 + 单卡               │
-│  FeedbackSink + TimingBandit(只学择时)                                     │
-│  Fulfillment: Notion封板(outbox幂等) / Track-A播放                          │
-│  ★ S8 横切: ParamStore · TelemetryBus/MetricsEngine · ContractGuard ·      │
-│             DebtRegistry · egress_to_external(唯一第三方出境点)             │
-└──────┬───────────────────┬───────────────────────┬────────────────────────┘
-       │                   │ (唯一第三方出境瓶颈)    │
-┌──────▼──────┐  ┌─────────▼──────────┐   ┌─────────▼──────────┐
-│ L3 数据层    │  │ L4 外部能力(热插拔)  │   │ L5 MCP Server       │
-│ PG·Redis·OBJ │  │ NotebookLM(仅Track-A)│   │ content-only 只读角色│
-│ 隔离桶+TTL   │  │ STT · LLM · Notion   │   │ 续聊句柄(RULE-6)     │
-└─────────────┘  └─────────────────────┘   └─────────────────────┘
-```
-
-> **关键架构断言**：`Understanding Pipeline` 内部有**两条物理隔离的处理路径**——Track-A 文档路径（可经唯一出境点去 NotebookLM/MCP）与 Track-B 录音/转写路径（永不离开内部信任域）。两者共用队列基础设施，但**数据通道不交叉**（详见 §1.6 信任边界）。
-
-| 组件 | 一句话职责 |
-|---|---|
-| 设备/模拟器 | 字节级等价双形态；采集 + 1-bit + 熄屏的哑终端 |
-| Device Gateway | 设备长连鉴权、音频/情境/反馈入口、卡下发 |
-| WeChat Adapter | 微信服务号回调，Track-A 原位捕获入口 |
-| Privacy Cage | 同意 FSM、声纹门控(STT前)、隔离桶、删除作业 + 回执、出境守卫 |
-| Understanding Pipeline | 两条物理隔离路径：A 文档(可出境) / B 录音转写(永不出境) |
-| Orchestrator | 唯一发卡者：idle + 触发 + 节流 + 择时 + 单卡，串行决策 |
-| FeedbackSink / TimingBandit | 回写 Yes/No/ABORT；只学择时不学内容 |
-| Fulfillment | Yes 后 Notion outbox 幂等写入 / Track-A 播放触发 |
-| MCP Server | content-only 续聊；独立只读 DB 角色，无 raw 凭证 |
-| S8 横切层 | 参数热生效 + AC 指标 + RULE 断言 + 技债记账 + 唯一出境点 |
-
-### 1.3 统一候选状态机（Orchestrator 核心）
-
-两条轨道产出的提议在 Orchestrator 里抽象成统一 `Candidate`，走同一状态机——把「轨道 A/B 各异的生产过程」与「统一的择时-1bit-履约收口」解耦。`Candidate.kind ∈ {topic_offer,audio_play,track_b_seal}`；`audio_play.parent_id` 指向已接受的 `topic_offer`，使轨道 A 两阶段复用同一状态集而不新增状态。
-
-```
-[DRAFT] --生产完成--> [READY]
-[READY] --被选中且 idle & 未超节流 & 时机合适--> [OFFERED] (卡已下发, 启 RESP_TIMEOUT)
-[OFFERED] --双击 Yes--> [ACCEPTED] --履约完成--> [FULFILLED]
-[OFFERED] --超时/无视 No (EDGE-1)--> [DECLINED]      (静默消失, 不重弹)
-[OFFERED] --开口/来电/来消息 ABORT (EDGE-2)--> [READY] (退回候选池, 只调择时, 可再议)
-[READY] --长期无空闲窗口/衰减过期 (EDGE-3)--> [EXPIRED]
-[DRAFT] --外部能力失败超重试上限 (EDGE-5)--> [DISCARDED] (静默丢弃, 不报错)
-[ACCEPTED] --设备离线/履约中断 (EDGE-6)--> [ACCEPTED]   (持久化, 恢复后补完, 绝不丢)
-```
-
-- `ABORT → READY`（非 DECLINED）：状态机层面强制 EDGE-2/FR-G3「ABORT 只调择时、不消耗内容」。
-- `No → DECLINED 且不重弹`：EDGE-1 / RULE-3；但 `audio_play No/timeout` 表示「现在不听」，候选回到 `READY`，只可在全局 cooldown/daily cap 与 TTL 内有限重议。
-- `READY` 有 TTL → `EXPIRED`：EDGE-3，候选衰减不堆积成待办债。
-- `ACCEPTED` 是**持久化检查点**：EDGE-6，Yes 落库即进入 at-least-once 履约保证（§7）。
-
-### 1.4 轨道 A 端到端时序
+## 2. End-to-end architecture
 
 ```mermaid
-sequenceDiagram
-  autonumber
-  participant U as 用户(微信)
-  participant WXA as WeChat Adapter
-  participant ING as Ingestion
-  participant PIPE as Pipeline(worker)
-  participant NLM as NotebookLM(Track-A only, 经唯一出境点)
-  participant ORC as Orchestrator
-  participant DEV as 设备/模拟器
-  participant FUL as Fulfillment
-  U->>WXA: 转发文章链接/PDF/文本 (IN-1, CON-2)
-  WXA->>ING: 校验类型+去重, 提交 source
-  ING->>ING: 抓取+清洗+格式标准化 (FR-A1)
-  alt 无法解析 (EDGE-10)
-    ING-->>U: 可选非打扰式告知, 静默跳过, 不阻塞
-  end
-  ING->>PIPE: enqueue extract_topic
-  PIPE->>NLM: NotebookLM 提取 topic 候选 (FR-A2/FR-A3, DEBT-2)
-  alt NLM topic 失败/超时 (EDGE-5)
-    PIPE->>PIPE: internal LLM degraded fallback 产出 topic/board
-  end
-  PIPE->>PIPE: topic 去重/合并 + 生成 topic-scoped 信息看板 (OUT-3, EDGE-8)
-  PIPE->>ORC: Candidate(kind=topic_offer, track=A, READY)
-  Note over ORC: 等 idle 窗口 + 节流闸
-  ORC->>DEV: push_kind=topic_offer: "想了解《主题》吗?" (OUT-1, FR-A4)
-  DEV->>ORC: 双击 Yes (IN-3)
-  ORC->>FUL: ACCEPTED → 持久化 AUDIO_REQUESTED (EDGE-6)
-  FUL->>NLM: 仅对已接受 topic 按 PARAM-AUDIO_LEN 生成音频 (OUT-2)
-  NLM-->>FUL: AUDIO_READY 或明确终态
-  FUL->>ORC: Candidate(kind=audio_play,parent_id=topic_offer,READY)
-  ORC->>DEV: 新 idle+节流窗口 push_kind=audio_play: "音频好了, 现在听?"
-  DEV->>ORC: 双击 Yes (IN-3)
-  FUL->>DEV: 耳机播音频(OUT-2) + 手机看板(OUT-3)
-  DEV->>DEV: 交互结束, 屏尽快熄灭 (FR-D2)
-  U->>DEV: 看板高亮/备注(归用户自己, RULE-10)
+flowchart LR
+    U["User: Start / Stop"] --> UI["Device UI state"]
+    MIC["Board microphone + I2S"] --> CAP["High-priority capture task"]
+    UI --> CAP
+    CAP --> RING["Fixed 4 MiB PSRAM PCM ring"]
+    RING --> WRITER["Priority-5 segment writer"]
+    WRITER --> ACTIVE["Active WAV on wear-levelled FATFS"]
+    ACTIVE -->|"close header + metadata"| CLOSED["Durable closed segment"]
+    CLOSED --> Q["Sequential uploader"]
+    Q -->|"HTTP POST over Wi-Fi"| API["Minimal FastAPI receiver"]
+    API --> VAL["Token, checksum, WAV, metadata validation"]
+    VAL --> STORE["Run directory on local filesystem"]
+    STORE -->|"matching SEGMENT_ACK"| Q
+    Q -->|"after ACK: delete WAV, then metadata"| CLOSED
 ```
 
-### 1.5 轨道 B 端到端时序
+While the uploader handles segment *N*, the writer drains PSRAM into segment
+*N + 1* and the capture task continues publishing complete I2S blocks. The
+active file is never put on the upload queue. The receiver returns a normal
+JSON acknowledgment only after it has accepted the complete WAV and written
+its artifacts.
+
+### Required topology
+
+| Boundary | Choice |
+| --- | --- |
+| Device | One ESP32-S3-Touch-AMOLED-1.75C |
+| Network | Device joins one preconfigured Wi-Fi network in STA/client mode |
+| Transport | Sequential HTTP POST of closed WAV files |
+| Demo endpoint | `http://<host>:8000/v1/device/audio-segments` on the same LAN; `<host>` is operator-selected local configuration |
+| Receiver | One FastAPI process for one demo device |
+| Persistence | One wear-levelled FATFS volume on device; ordinary files on receiver |
+
+## 3. Device UI state machine
+
+### Required design
 
 ```mermaid
-sequenceDiagram
-  autonumber
-  participant DEV as 设备/模拟器
-  participant GW as Device Gateway
-  participant PC as Privacy Cage(同意+声纹门控)
-  participant PIPE as Pipeline(worker)
-  participant ORC as Orchestrator
-  participant FUL as Fulfillment
-  participant NOTION as Notion
-  Note over DEV: 前提: 持有有效 collection_token (RULE-7) 才上传
-  DEV->>GW: always-on 音频分片 (IN-2, FR-B1)
-  Note over DEV,GW: 网络中断→本地 WAL, 恢复续传 (EDGE-6)
-  GW->>PC: 音频帧
-  PC->>PC: ① consent ACTIVE? ② 声纹门控(VAD切段→VP) 仅 SELF 通过 (EDGE-4)
-  PC->>PIPE: 仅 SELF 段 → STT → 抽取 action-items (FR-B2)
-  PIPE->>PIPE: 两级去重归并 (EDGE-8) → 当日候选篮(带衰减 EDGE-3)
-  Note over DEV: 起身离开/关机 触发点
-  DEV->>GW: 情境信号: 离座/摘下 + idle (IN-4)
-  GW->>ORC: 触发
-  ORC->>ORC: on_window_open: DND/通话/驾驶硬否决(FR-G1) → 节流 → 取候选快照
-  alt 当天候选为空 (EDGE-7)
-    ORC->>ORC: 不推送(不为推送而推送)
-  else 有候选
-    ORC->>DEV: push-card "今天 N 个开口循环, 封板到明早第一格?" (FR-B3, OUT-1)
-    DEV->>ORC: 双击 Yes + seal_batch_id (IN-3)
-    ORC->>FUL: ACCEPTED → 持久检查点 (EDGE-6)
-    FUL->>NOTION: 自动写入 N 条, item 级幂等 (FR-B4/B5, OUT-4)
-    DEV->>DEV: 屏尽快熄灭 (FR-D2)
-  end
+stateDiagram-v2
+    [*] --> Connecting
+    Connecting --> Ready: Wi-Fi connected
+    Connecting --> Connecting: retry
+    Ready --> Recording: Start
+    Recording --> Recording: close and upload segment
+    Recording --> RecordingLocal: Wi-Fi lost
+    RecordingLocal --> Recording: Wi-Fi restored
+    Recording --> StoppedUploading: Stop
+    RecordingLocal --> StoppedUploading: Stop
+    StoppedUploading --> StoppedFinalizing: pending ACKs reach zero while cleanup remains
+    StoppedUploading --> Complete: pending ACKs zero and no artifacts or reservations
+    StoppedFinalizing --> StoppedFinalizing: cleanup retry
+    StoppedFinalizing --> Complete: cleanup complete and no artifacts or reservations
+    Complete --> Recording: Start next session
+    Recording --> StorageError: storage exhausted
+    RecordingLocal --> StorageError: storage exhausted
 ```
 
-### 1.6 信任边界（RULE-6 / CON-5 红线，架构层强制）
+The user-facing text is limited to:
 
-```
-┌────────── 信任域 A: 云端内部可信区 ──────────┐
-│  可流转: 原始录音 / 逐字转写 / 文档原文 / action-item 意图
-│  组件: Ingestion, Privacy Cage, STT, LLM, Pipeline, Orchestrator, DB, OBJ
-│  录音/转写 只在此域内流动
-└──────────────────────────────────────────────┘
-        │  ★ 唯一出境点 egress_to_external()  (§11)
-        │  统一字段闸: track / content_class / speaker_label  fail-closed
-        ├──────────────────────────────┬───────────────────────────┐
-        ▼                              ▼                           ▼
-┌──────────────────────┐  ┌──────────────────────┐  ┌──────────────────────────┐
-│ 第三方 NotebookLM     │  │ 任务后端 Notion        │  │ 外部 Agent (经 MCP)        │
-│ ✅ 仅 Track-A 文章正文 │  │ ✅ 仅加工后的意图句     │  │ ✅ 仅 CLASS-2 内容层(track=A)│
-│ ❌ 录音/转写/Track-B   │  │ ❌ 录音/转写/原文       │  │ ❌ 录音/逐字稿/他人语音      │
-└──────────────────────┘  └──────────────────────┘  └──────────────────────────┘
-```
+- `Connecting to Wi-Fi`, `Ready`, and Wi-Fi `Connected` or `Offline` status;
+- `Recording` or `Recording · uploading segment N`;
+- `Wi-Fi lost · recording locally` without ending capture;
+- `Stopped · uploading N` while one or more matching ACKs remain;
+- `Stopped · finalizing` after all matching ACKs arrive but artifacts or
+  upload/cleanup reservations remain; and
+- `Complete · N segments uploaded` only after every matching acknowledgment,
+  successful local cleanup, and clearance of every segment artifact and
+  upload/cleanup reservation.
 
-工程化强制（非靠约定，三层底座共同支撑唯一出境点）：
-1. **类型签名**：发往 NotebookLM 的入参类型只接受 `TrackADocument`（持 `clean_text`，无音频/转写引用）；Track-B 路径在代码层**根本不持有**任何 egress provider 引用。
-2. **DB 物理隔离**：MCP Server 用**独立只读 DB 角色**，权限仅 `SELECT` content schema（CLASS-2），对 raw bucket / transcript / action_items.raw_quote **无授权**；`documents.origin CHECK(origin='track_a')` 使 Track-A 表里物理上不可能出现 Track-B 行。
-3. **运行期出境守卫**：`egress_to_external()` 对每个出站对象校验 `track/content_class/speaker_label`，缺字段/非白名单/带 audio|transcript 标记/foreign 说话人 → 抛 `ContractViolation`（fail-closed，不静默降级），并记 AC-3 破例事件（`evidence` 不含原文）。
+`Upload error` is an orthogonal, nonterminal indicator layered on the current
+lifecycle state after a retryable upload or acknowledgment failure. It remains
+visible for the affected segment until that segment receives its matching ACK;
+it does not itself enter or leave Recording, stopped, or Complete states.
 
-### 1.7 部署拓扑：单机 demo 优先
+`RecordingLocal` is entered only after Wi-Fi connectivity is lost. An upload
+delay while Wi-Fi remains connected leaves the lifecycle in `Recording` and is
+represented by the current upload/pending counts; a retryable upload or
+acknowledgment failure additionally raises the orthogonal `Upload error`
+indicator under E9.
 
-**单台云主机（single-box），Docker Compose 一键起，逻辑分层但物理共置。**
+Start is enabled only when Wi-Fi is connected and no previous session has
+pending artifacts or reservations. A zero pending count is only an upload
+backlog observation; it is not Complete until the distinct cleanup event and
+artifact/reservation checks pass. Stop is enabled only during capture. Display
+sleep is a presentation-only transition: it must not change capture, upload,
+session, or button state. During recording, a double-tap wakes the display
+without issuing Start or Stop.
 
-```
-docker compose:
-  • fastapi-app   (Device Gateway + WeChat Adapter + Orchestrator + 各 service, async)
-  • worker        (arq: Pipeline / 履约 / 声纹门控 / NotebookLM)
-       └ 含 Playwright+Chromium (~170MB, notebooklm-py 专用隔离 worker 池)
-  • postgres      (元数据/状态机/候选/反馈/事件日志, RLS 行级隔离)
-  • redis         (arq 队列 + 调度 + 在线状态 + 节流计数 + 参数缓存)
-  • minio         (对象存储, 隔离桶, S3 兼容, per-tenant 前缀 + TTL)
-  • mcp-server    (独立进程, content-only 只读 DB 角色)
-反代: Caddy/Nginx → HTTPS (微信回调 + WSS 均需 TLS)
-```
+### Current implementation
 
-**为什么单机而非微服务**：①规模——spec §3.1 仅 3–6 名试用者、N3 不做量产硬件，无高并发/多区域需求；②目标——demo 验的是 G1 链路可行 + G2 主动递被接受，非容量/SLA，单机最快跑通、最易演示、最易整体清理（`docker compose down -v` 即净，对应 CON-5③）；③保留可拆分性——组件已按层 + Provider/队列/DB 解耦，将来拆服务无需重构。
+**Implemented / Unverified.** The LVGL interface has only Start and Stop and
+retains the 10-second display sleep plus double-tap wake behavior. An
+independent Wi-Fi label shows `Connecting`, `Connected`, or `Offline`; the
+existing 200 ms LVGL timer pulls the synchronized Wi-Fi status and one
+recorder-owned lifecycle snapshot. Network, writer, uploader, and cleanup
+contexts update synchronized non-LVGL facts only. The timer and button
+callbacks perform no FATFS scan, filesystem finalization, Wi-Fi wait, or HTTP
+work. Before recorder runtime initialization completes, snapshot reads return
+an all-zero disabled state without touching recorder synchronization. The
+runtime-ready flag is published under the initialization spinlock only after
+the mutexes and writer task succeed, and those objects remain stable once it is
+true.
 
-**双形态并存**：真机固件与软件模拟器经同一 WSS 端点、同一 Device Protocol（§2.3）接入，云端不区分（仅 `device_class` 字段供观测）。硬件就绪用硬件、故障切模拟器，链路始终可测——直接服务 AC-1。
+The app state now distinguishes initial `Ready`, record-starting, `Recording`,
+record-stopping, and stopped lifecycle state. Start is visually available only
+when the recorder is initialized, Wi-Fi has an IP, recording is inactive, the
+cached namespace state is known clear, and the lifecycle is either the initial
+pre-session state or the prior session's cleanup-gated Complete state. Both the
+click callback and priority-4 command task re-check those facts, and the
+recorder's existing authoritative artifact/reservation scan and active-file
+open remain the final defense. Stop is sent through the existing command queue,
+so its writer drain and finalization run in `app_cmd`, not LVGL. The capture
+task continues admitting PCM while that command is pending; the recorder mutex
+inside Stop remains the exact F8 admission boundary.
 
-### 1.8 模块化单仓与可独立单元边界
+The snapshot reports current-session finalized, matching-ACKed, and pending
+counts; the exact active-session segment targeted by the sequential uploader;
+stopped state; cached namespace/cleanup truth; and an identity-bound
+upload-error latch. The screen shows `Stopped · uploading N` while matching
+ACKs remain, `Stopped · finalizing` at zero pending while any
+artifact/reservation remains, and `Complete · N segments uploaded` only after
+the stopped-session and namespace gates both pass. Session-level Complete
+permits a later Start when Wi-Fi is connected, but it is not the A2 overall
+demo-completion claim.
 
-本设计采用 **modular monorepo**：单仓保证 `spec/design/management`、协议、参数、隐私红线与契约测试在一个 PR 内原子同步。**单元目标按 demo 右尺度限定为三件事：可独立「构建 + 验证 + 产物定位」，再聚合为一次 demo 发布**。产物定位意味着每个单元有明确 build 输出或摘要（schema、bundle、image digest、firmware image、compose config），便于长时间自动生成后追查“哪个单元漂了”；但 Demo 阶段**不做 per-unit 独立 release**，最终仍只有一次 `docker compose` 聚合发布和一个 demo tag。Demo 阶段不拆多仓，原因是 3 人规模下多仓会放大协议漂移和发布编排成本；但单仓内部不能变成一个不可分的"大应用"。**本表是单元边界的唯一所有者**（management.md §3.2 引用本表，仅另加 Owner 列）。
+The three user-facing numbers intentionally have different meanings:
+`Recording · uploading segment N` uses the finalized current-session segment
+index presently targeted by the sequential uploader, never the active WAV
+index; `Stopped · uploading N` uses the count still awaiting matching ACK; and
+`Complete · N segments uploaded` uses the equal matching-ACK/finalized total.
+The uploader publishes that exact run/index only after its authoritative
+reservation succeeds, retains it through retry delay, and clears it on that
+segment's matching ACK before cleanup or when reservation validation abandons
+the target. The separate count line always displays current-session `Uploaded`
+matching ACKs and `Pending = finalized - matching ACKed`; pending excludes
+cleanup-only work.
 
-> **骨架期状态**：下表是 M0 目标边界；当前 `.github/workflows/ci.yml` 仍是**单体流水线**（非 per-unit matrix），per-unit 构建脚本随实现补齐（task.md T0.14）。读到本表不等于 per-unit 制品流水线或独立发布系统已存在。
+Recovery ACKs from an older run do not alter the displayed current-session
+counts. Before any new session, a recovered or ambiguous namespace is shown
+conservatively as `Stopped · finalizing` with current-session counts at zero;
+Start remains disabled until the existing recovery owner makes the
+authoritative namespace clear. This avoids inventing a global backlog count or
+claiming initial Ready/Complete for artifacts whose run is not the current UI
+session.
 
-独立单元的粒度按"可交付运行面/契约面"划分，而不是按人员或目录随意拆：
+Once the selected/reserved segment's Wi-Fi wait succeeds, any retryable WAV
+snapshot load/hash, HTTP-client initialization/open/write/status/read, or ACK
+validation failure latches `Upload error` to its exact run ID and segment
+index. A pure disconnected Wi-Fi wait does not raise it. Reconnect, retry
+start, Stop, refresh, sleep/wake, and unrelated ACKs do not clear it; the same
+run/index matching ACK clears it before cleanup, so cleanup failure remains
+`Stopped · finalizing` without being represented as another POST.
 
-| 单元 | 源码边界 | 可定位产物（聚合为一次发布） | 独立验证 |
-|---|---|---|---|
-| `protocol-contracts` | `protocol/`, generated `simulator/src/protocol` | schema + 生成类型 + 生成摘要 | schema lint + 两端生成物 diff + 协议白名单 contract tests |
-| `cloud-core` | `cloud/common`（含由 protocol 生成的 pydantic）, `cloud/contract`, `config`, `debt`, `cloud/telemetry` | 内部 Python 包或源码包摘要 | unit + contract + traceability/debt/param sync |
-| `cloud-runtime` | `cloud/api`, `cloud/pipeline`, `cloud/orchestrator`, `cloud/privacy`, `cloud/fulfillment`, `cloud/providers` | `fastapi-app`/`worker`/`mcp-server` image digest | unit + integration + guarded compose build |
-| `simulator` | `simulator/` | web/mobile simulator bundle + protocol fixture | `tsc`/eslint + protocol fixture + e2e fault injection |
-| `frontend` | `frontend/` | board/consent UI bundle | `tsc`/lint + UI smoke + RULE-10 static checks |
-| `firmware` | `firmware/` | ESP32-S3 firmware image + protocol conformance report | protocol conformance + device FSM tests; non-blocking until hardware ready |
-| `infra-demo` | `docker-compose.yml`, `.github/`, `scripts/`, `migrations/` | compose 聚合配置 + CI gate 报告 | compose config/build, migration smoke, all sync hooks |
+The 200 ms renderer now reads each periodically refreshed label's current text
+and mutates `wifi_label`, `segment_count_label`, `upload_error_label`, or
+`status_label` only when its intended text differs. Event-driven status updates
+use the same comparison. This introduces no second UI cache and preserves the
+single synchronized recorder snapshot, exact upload-error identity, lifecycle
+counts, button gates, display sleep, and double-tap wake. The label guard is
+implemented and was loaded in failed runs `esp32s3-dev-498737775` and
+`esp32s3-dev-489208792` and in the successful prior exact-`466c826` primary run
+`esp32s3-dev-273453801`. That prior run also contained the change-sensitive
+LVGL labels, but it does not isolate them as causal. Redundant invalidation is
+therefore not established as the reason for the improvement, and any smaller
+LVGL contribution remains unresolved. The socket diagnostic and that prior run's
+bounded per-write conclusions are adjudicated in Section 5.
 
-> **`cloud/common` 归属**：唯一归 `cloud-core` 单元。由 `protocol/` schema 生成的 pydantic 落 `cloud/common`，视为 **cloud-core 消费 protocol-contracts schema 的构建产物**（generator 属 protocol-contracts，产物落点属 cloud-core），不再让 `cloud/common` 同时挂在两个单元名下（修原"源码边界不相交"自相矛盾）。
+The lifecycle source paths compile. Historical pre-label run
+`esp32s3-dev-430086770` ended automatically on storage exhaustion, and
+post-label rerun `esp32s3-dev-498737775` preserved its original failed-primary
+adjudication: Stop was materially late under that run's safety instruction and
+no ACK preceded Stop. The prior exact-`466c826` primary then physically passed
+E3, G4, G7 run-scoped, G8/K9, and K1-K7 while exercising post-flash Connecting/Ready,
+Recording with correct counts, sleep/double-tap wake, stopped drain, and
+cleanup-gated Complete. A distinct second Start after Complete reset the
+current-session counts and passed G9 run-scoped. Controlled Offline presentation
+(G3), the E9/G5 injected-failure and persistence matrix, and the G6
+`Stopped · finalizing` visual transition remain Not Established. Session
+Complete still is not the A2 overall demo-completion claim.
 
-依赖方向固定：`protocol-contracts` → `cloud-core` → `cloud-runtime`；`simulator/frontend/firmware` 只消费协议与 HTTP/WSS/OpenAPI 形状，不反向依赖云端内部模块。任何跨单元公共数据结构必须先落到接缝 K1–K11 或 `cloud/common`，禁止通过临时 import 穿透目录边界（此规则以**评审**强制——demo 规模不另加 import-linter 脚本）。最终 demo 以 `docker compose` 聚合发布；**git tag + commit SHA 已钉住全部单元**（monorepo 一个 SHA = 全单元），记录 compose build 落出的镜像摘要和前端/固件 bundle 摘要即可定位"协议变了、模拟器未更新"这类漂移；该漂移仍由 H4 协议无漂移闸 + 单 PR 原子同步覆盖，无需 per-unit release tag。
+## 4. Audio capture and segment lifecycle
 
-### 1.9 M0 风险 Spike（冻结接缝前必须验证）
+### Required lifecycle
 
-M0 不是只写桩。为了让后续长时间自动化生成代码不建立在假前提上，以下风险必须在接缝冻结前以最小 spike 验证并记录结果；失败不改 spec，先在 task/ADR 中调整实现路径：
+1. Start creates a unique run ID, resets the run's segment index to 1, and
+   opens a WAV with a placeholder 44-byte header. Before Start is made
+   available, firmware startup must have allocated the fixed PSRAM ring and
+   created its writer; failure leaves the device in a visible startup error
+   with no internal-RAM fallback.
+2. The I2S task continuously drains the microphone. During the session, a
+   buffer becomes admitted only when its recorder write acquires the
+   recorder/session lock, finds admission open and a free ring slot, and
+   publishes one complete 4,096-byte block. Outside the session, drained PCM is
+   discarded.
+3. The priority-5 writer consumes published ring slots in FIFO order. It
+   selects only contiguous same-segment spans of at most 8 slots/32,768 bytes,
+   performs the FATFS capacity check and one direct append without the
+   recorder/session lock, then advances the tail only after the complete batch
+   and any required rotation succeed.
+4. At the fixed segment boundary, the writer rewrites the WAV header, flushes
+   and closes the file, persists its upload metadata, makes it eligible for
+   upload, and opens the next placeholder. Capture continues to publish while
+   those operations run. Word boundaries do not affect segmentation.
+5. Stop takes the same recorder/session lock. A buffer whose recorder write
+   acquired it first may finish its PSRAM publication. Once Stop acquires the
+   lock, no later buffer is admitted. Stop closes admission and captures its
+   monotonic timestamp under that lock, then releases it, wakes the writer, and
+   waits. The writer drains every successfully published block in FIFO order,
+   finalizes a nonempty partial or removes the zero-data placeholder, and
+   returns the latched result. A buffer already read from I2S but not admitted,
+   and all later buffers, is discarded and is never persisted or transmitted.
+   The I2S task may continue draining in this discard-only mode while uploads
+   finish.
 
-| 风险 | 最小验证 | 影响的接缝 |
-|---|---|---|
-| 微信服务号入口 | 回调验签、快速 200、链接/PDF/文本样例落 raw 并 enqueue | K5 / Track-A ingestion |
-| NotebookLM / fallback | `notebooklm-py` 探活或明确不可用；验证 TTS/看板-only 降级可让 Document READY | K3 / DEBT-2 / EDGE-5 |
-| Notion 履约 | 假 Provider + 一次真实沙盒写入路径，验证 item 幂等字段可落库 | K3 / K8 / RULE-5 |
-| 设备/模拟器协议 | 最小 HELLO、CARD_PUSH、CARD_RESULT 往返；确认 `YES/NO/ABORT` 三态与无 feed 字段 | K1 / K5 / FR-D1 |
-| 本地 dev harness | `uv run pytest tests/unit -q`、H1-H3、契约静态扫描、任务治理脚本在干净环境可跑 | K11 / infra-demo |
+### Current implementation
 
-这些 spike 是 harness 稳定性的地基：只有外部能力、协议和本地验证链路被证明可运行，后续 agent 才能按接缝持续生成实现代码。
+The capture task reads 1,024 stereo PCM frames per I2S call at priority 7,
+including while no recording session is active. Its acquisition of the
+recorder/session mutex inside the recorder write is the exact PCM-admission
+boundary; a Stop that acquires that mutex first makes the later write reject
+the buffer without persistence. Its admitted work is limited to bounded
+validation, that short mutex, one 4,096-byte copy into a fixed PSRAM slot,
+head/count updates, and a direct task notification. It performs no capacity
+query, allocation, filesystem operation, rotation, or per-buffer log.
 
----
+The PSRAM ring is one contiguous 4,194,304-byte allocation with 1,024 fixed
+slots, or 65.536 seconds at the current format. It is allocated with explicit
+external-RAM capabilities and never falls back to internal RAM. A single
+priority-5 writer selects a contiguous tail batch while every selected slot
+remains counted, releases the recorder/session mutex for capacity checks and
+all file/metadata I/O, and advances the tail and count only after the complete
+batch and any required rotation/open succeed. A batch is bounded by 8 slots,
+the ring wrap, and the current segment remainder. While admission is open, the
+writer waits for that bounded batch or segment remainder; after Stop or another
+admission closure it drains any smaller published span immediately. The
+priority-7 capture task remains above the priority-6 display worker and every
+other application-controlled task.
 
-## §2 设备固件 + 软件模拟器
+The capacity query covers the complete selected batch and retains the existing
+64 KiB free-space reserve. If that batch does not fit but one 4,096-byte slot
+still satisfies the same reserve test, the writer appends that one slot instead
+of rejecting PCM that the previous single-slot path could accept. A failed
+capacity query never enters that fallback and instead follows the existing
+fail-closed storage-error path. The selected full span or one-slot fallback is
+counted in the segment timing even when its final capacity result rejects it.
+The writer issues one `fwrite` directly from the selected contiguous PSRAM span
+and uses no staging buffer or additional PCM copy.
 
-> 回答 spec §13 #2。设备是「哑终端 + 1-bit 阀门」：所有「该不该推、推什么、写哪里」都在云端；设备只负责①采集上传音频、②在云端授权下亮一张卡、③把双击/超时/打断变成 1-bit 结果回云、④尽快熄屏。把智能放云端，是满足 RULE-2/RULE-8 的**结构性手段**——设备没有「对话/启动器」能力，就破不了这两条红线。
+The writer rotates after accumulated PCM reaches the configured threshold of
+`CONFIG_AUDIO_SEGMENT_SECONDS * 64,000` bytes. Each admitted buffer is 1,024
+stereo PCM frames, or 4,096 bytes and 64 ms. At the required 10.000-second
+target, 156 buffers contain 638,976 bytes and 9.984 seconds, so rotation occurs
+after buffer 157 at 643,072 PCM bytes and 10.048 seconds. The overshoot is less
+than one buffer; no admitted buffer is intentionally split, repeated, or
+discarded. Metadata preserves the actual byte-derived duration, while
+`segment_start_ms` remains the nominal index-derived offset. The next segment
+index is opened after the previous header and metadata are finalized. A writer
+batch never crosses that 157-slot boundary.
 
-### 2.1 两形态、一协议
+The current local artifacts are:
 
-- **DEV-FW**：真实 ESP32-S3 + 1.75″ AMOLED（ESP-IDF / FreeRTOS，C）。
-- **DEV-SIM**：协议兼容软件模拟器（Web/手机，TypeScript）。
-
-两者对云端**字节级等价**（除 `device_class` 字段）。模拟器既是 demo fallback，也是 CI 里对云端的协议一致性夹具（可注入「无网络/丢 ACK/重启/超时不操作」等用例自动跑 EDGE-1/2/6）。
-
-**固件模块（FreeRTOS 任务）**：M1 AudioCapture（I2S→VAD→Opus→切片）、M2 Uplink（封帧/发送/离线写 WAL）、M3 LinkLayer（WSS 主 / BLE 备、心跳、序号/ACK、重连）、M4 CardFSM（1-bit 卡状态机）、M5 InputSense（双击检测、VAD 开口、来电/来消息中断）、M6 Display（绘卡/熄屏/TTD 计时）、M7 AudioOut（A2DP 中继云端音频到现成耳机）、M8 Consent（物理采集开关 + 采集指示灯 + 云指令）、M9 OfflineBuffer（LittleFS WAL）。
-
-> **刻意不存在的模块**：无 feed/历史渲染器、无下一卡预取器、无端侧对话/ASR、无 App 网格 launcher。**用「不存在」结构性强制 RULE-2/3/4/8。**
-
-### 2.2 1-bit 卡状态机（FSM）
-
-```
-IDLE → CARD_SHOWN → RESOLVING → DARK → IDLE
-        ├─ double-tap (≤DOUBLE_TAP_WINDOW) → YES
-        ├─ timeout    (=RESP_TIMEOUT)       → NO
-        └─ speak/call/msg                   → ABORT
-```
-
-落红线的控制规则：
-- **单卡保证**：`CARD_SHOWN/RESOLVING` 期间**丢弃**任何新到 `CARD_PUSH`（回 `CARD_REJECTED{busy}`）。云端无法用连推制造 feed。〔FR-D1, RULE-3〕
-- **熄屏先于网络 ACK**：`RESOLVING→DARK` 的熄屏**先于** `CARD_RESULT` 的网络 ACK 完成；结果写 WAL 持久化后台重发，屏幕不被网络阻塞。〔FR-D2, PARAM-TTD, EDGE-6〕
-- **ABORT 是本地一等公民**：M5 检测到开口/来电/来消息直接驱动 FSM 到 ABORT，**不经云端往返**，绝不「追问是否继续」。〔RULE-2, EDGE-2〕
-- **YES 语义在云端**：设备只回 `result=YES`，本地**不履约任何对外动作**（写 Notion 由云端做）——结构性满足 RULE-5。
-- **看门狗**：独立硬件 watchdog + `screen_on_guard`，任何态停留超 `ttd_max` 强制熄屏回 IDLE，防意外常亮。〔EDGE-11〕
-
-### 2.3 设备↔云协议（Device Protocol，固件与模拟器共用）
-
-- **传输**：控制面 + 推送面走单条 **WSS** 长连（双向、低延迟，云端可主动下发卡）；音频走 WSS 二进制帧（Opus@16kbps，~200ms/chunk）；备链路 BLE GATT（经配套手机中继）。
-- **会话**：`HELLO`/`HELLO_ACK` 握手，协商 `epoch`（设备每次启动自增，区分重启后的 seq 空间）。
-
-**上行（device→cloud）关键消息**：
-
-```jsonc
-// ★ HELLO 必须携带 collection_token（采集唯一授权凭证, §9）
-{ "type":"HELLO", "device_id":"esp32-001", "device_class":"hw|sim",
-  "fw_ver":"0.3.1", "epoch":42, "last_acked_seq":1380,
-  "collection_token":"<signed-JWT>",   // ★ 无有效 ACTIVE token → Gateway 拒收音频
-  "consent_telemetry":true,            // 仅遥测, 非授权依据 (P5)
-  "caps":["audio.opus","a2dp","ble"] }
-{ "type":"AUDIO_CHUNK", "seq":1381, "epoch":42, "ts_ms":..., "codec":"opus", "dur_ms":200, "vad":true }
-{ "type":"CTX_SIGNAL", "ts_ms":..., "motion":"still|walk|vehicle", "in_call":false,
-  "vad_active":false, "worn":true, "batt":0.82 }     // IN-4 原信号, 设备不判 idle
-{ "type":"DEVICE_DOFF", "ts_ms":... }                // 摘下设备, FR-B3 关机触发本地兜底
-{ "type":"CARD_RESULT", "card_id":"c_7f3a", "result":"Yes|No|ABORT",
-  "ts_shown_ms":..., "ts_resolved_ms":..., "ttd_ms":740,
-  "reason":"double_tap|timeout|speak|incoming_call|incoming_msg" }   // ★ 超时 NO 以此为准
-{ "type":"CARD_REJECTED", "card_id":"...", "reason":"busy|consent_off|in_call" }
-{ "type":"CONSENT_STATE", "consent":false, "action":"stop|delete_request", "ts_ms":... }
-```
-
-**下行（cloud→device）关键消息**：
-
-```jsonc
-{ "type":"HELLO_ACK", "session":"s_99", "audio_resume_from":1381,
-  "config":{ "resp_timeout_s":20, "ttd_max_s":10, "double_tap_window_ms":350, "ctx_period_ms":5000 },
-  "param_version":42 }                 // PARAM 下发, 可热调 (§10)
-{ "type":"CARD_PUSH", "card_id":"c_7f3a", "track":"A|B",
-  "push_kind":"topic_offer|audio_play|track_b_seal",
-  "headline":"想了解《XX》吗?", "expires_in_ms":20000 }
-{ "type":"AUDIO_STREAM_BEGIN", "card_id":"c_7f3a", "codec":"opus" }   // 随后下行 AUDIO_OUT → A2DP
-{ "type":"CARD_RESULT_ACK", "card_id":"c_7f3a" }     // 设备据此删 result_wal
-{ "type":"AUDIO_ACK", "ack_seq":1390 }               // 推进音频 WAL 截断点
-{ "type":"CMD", "cmd":"stop_capture|delete_done|force_dark|reconfig", "args":{...} }
-{ "type":"device-config", "param_version":42, "resp_timeout_s":20, "ttd_max_s":10, "ttl":86400 }
-```
-
-> **`HELLO_ACK.config` vs `device-config` 优先级**（避免两个载体同字段冲突）：`HELLO_ACK.config` 是**握手时的初始快照**（设备上线即装载）；`device-config` 是**热更新通道**（§10.3 改参后下发）。二者同携 `resp_timeout_s/ttd_max_s` 时，**以 `param_version` 更大者为准**（单调递增）；设备落 NVS 时记录 `param_version`，断网期间用最后一次为准。这是 §0.3「单源」纪律在协议层的落实。
-
-`audio_ready` 只对 `push_kind=audio_play` 有意义且必须为 `true`；`topic_offer` 卡不得携带 `audio_ready`，避免主题提议被误读为音频已生成。
-
-**协议层固化的 spec 约束**：反馈只有 `Yes|No|ABORT` 三态、**无第四态、无多轮字段**（RULE-2）；`CARD_PUSH` 一次只一张、无「下一条/列表/红点」字段（FR-D1/D3, RULE-3/8）；无「自动连播」消息类型（RULE-4）。Track-A 两阶段是两张独立 1-bit 卡，各自走 idle+全局节流，不在设备端形成会话态。
-
-### 2.4 离线缓冲与重连续传（EDGE-6）
-
-| 数据 | 持久化 | 丢失容忍 | 重连行为 |
-|---|---|---|---|
-| `AUDIO_CHUNK` | LittleFS ring-WAL（≥30min 容量） | 超容量丢最旧（音频可降级，呼应 EDGE-3） | 按 `seq` 从 `last_acked_seq+1` 续传 |
-| `CARD_RESULT`（尤其 YES） | LittleFS **独立 WAL，至 ACK 才删** | **零容忍**（EDGE-6 不丢「Yes 未完成」） | 重连优先重发未 ACK 项，幂等键=`card_id` |
-
-EDGE-6 责任拆分：**设备**保证 YES 不丢且可靠上送（双击瞬间写 WAL → 熄屏 → 后台指数退避重发至 ACK）；**云端**保证 YES→履约不丢且幂等补完（§7）。设备绝不在本地尝试履约（守 RULE-5）。
-
-### 2.5 设备侧同意与撤回（与 §9 协同，EDGE-9 关键修正）
-
-- 设备在未持有有效 `collection_token` 前，M1 **不启动音频采集**；上传必须携带 token，Gateway 校验签名 + 查 Redis 黑名单 + 查 `state==ACTIVE`。
-- **物理采集开关**（M8）在**断网时也立即停采**，并**清除撤回时刻之后的 WAL 段**——不依赖云端 `stop_capture` 送达。云端入口丢弃是安全网，设备本地停采是主路径，使「采集」真正在源头停止（修审计 M7/EDGE-9：离网续录漏洞）。
-
-### 2.6 关键取舍
-
-| 决策 | 选择 | 理由 | 被拒方案 |
-|---|---|---|---|
-| 音频上行 | WSS 长连 + 二进制帧 | 单连双工承载音频+卡推送+ACK；ESP-IDF 成熟；模拟器零额外依赖 | HTTP POST（包头开销/需另开长轮询）、纯 MQTT（broker 运维、异栈） |
-| 熄屏时机 | 先熄屏 + WAL + 后台重发 | 守 PARAM-TTD/RULE-4；可靠性靠本地 WAL + 幂等 | 等云 ACK 再熄（网络抖动违 TTD） |
-| 智能位置 | 全放云端，设备哑终端 | 红线靠「无能力」保证；模拟器可字节级等价 | 端侧 idle/ASR（招致 launcher 蠕变, 超 CON-1） |
-| 双击判定 | 本地 ISR + 时间窗 | 断网也能产生并 WAL 持久化 YES（EDGE-6 前提） | 云端判定（往返延迟、断网无法确认 YES） |
-
----
-
-## §3 轨道 A 云端处理管线（转发 → 清洗 → 主题 → 音频 + 看板）
-
-> 回答 spec §13 #3。覆盖 FR-A1/A2/A3、OUT-2/OUT-3，消费 IN-1。
-
-### 3.1 设计立场
-
-1. **管线是「流水线 + 状态机」**：每篇转发内容是一个 `Document`，走过固定 stage；每 stage 是**幂等、可独立重试、可独立失败**的 arq job，失败/超时**永不**回传用户错误（EDGE-5），只内部标 `discarded`/排队重试。
-2. **NotebookLM 是 demo 主路径但不写死为核心**：Topic extraction 与按需 audio generation 默认使用 NotebookLM，经 Provider 抽象与唯一出境点；NotebookLM topic 失败时 internal LLM degraded fallback 仍需产出可推送 topic/board。fallback 只保可用性，不承诺跨文档 N:M 合并等价。
-3. **第三方边界用类型 + 唯一出境点强制 RULE-6**：发往 NotebookLM 的载体只能是 `TrackADocument`，且经 §11 `egress_to_external()` 唯一出境点（统一字段闸）。
-
-### 3.2 Document 状态机
-
-```
-RECEIVED → FETCHING → CLEANING → TOPIC_EXTRACTING → TOPIC_READY(topic+board) → topic_offer READY
-              │           │              │                         │
-       (EDGE-10 失败)  (不可读)    (topic/fallback 全失败)       (长期无空闲) → EXPIRED
-topic_offer ACCEPTED → AUDIO_REQUESTED → AUDIO_GENERATING → AUDIO_READY → audio_play READY
-                                      │                │
-                                 (可恢复重驱)     (fallback/明确终态)
-```
-
-子产物状态（音频按需生成且允许独立降级）：`AudioState ∈ {NOT_REQUESTED, REQUESTED, RUNNING, READY(NotebookLM MP3), DEGRADED(fallback TTS), SKIPPED(看板-only), DISCARDED}`。
-
-**关键控制规则**：**看板是 topic_offer READY 的必要条件，音频不是**。`topic_offer` 只要求 `topic.state==READY` 且 `board.state==READY`；音频只在主题接受后以 `AUDIO_REQUESTED` 进入慢异步窗口。该请求必须持久化并由 worker+sweeper at-least-once 重驱，满足 EDGE-6。
-
-### 3.3 NotebookLM Provider（CON-3/DEBT-2 + 审计修正）
-
-```python
-@dataclass(frozen=True)
-class TrackADocument:           # RULE-6: 唯一可发往第三方的载体类型
-    document_id: str; title: str; clean_text: str; lang: str
-    origin: str = "track_a"     # 运行期断言锚点
-
-class AudioProvider(Protocol):
-    name: str
-    async def health(self) -> bool: ...
-    async def generate_audio(self, topic: Topic, *, audio_len_minutes: int, timeout_s: int) -> AudioResult: ...
-    # 抛 ProviderUnavailable/Timeout/RateLimited → orchestrator 重试或降级, 绝不冒泡到用户(EDGE-5)
-
-class TopicExtractionProvider(Protocol):
-    name: str
-    async def health(self) -> bool: ...
-    async def extract_topics(self, docs: tuple[TrackADocument, ...], *, timeout_s: int) -> TopicExtractionResult: ...
-
-# 默认实现 NotebookLMAudioProvider: async Playwright, 经唯一出境点 + per-user SessionPool
+```text
+<FATFS mount>/segment_000001.wav
+<FATFS mount>/segment_000001.meta.json
+<FATFS mount>/segment_000001.meta.json.tmp  # only during an interrupted metadata commit
 ```
 
-**审计修正（B2 · CON-5③ 跨用户混存）**：`notebooklm-py` 用 Google 会话 profile 而非 API key。`SessionPool` **以 `user_id`（或 `demo_session`）为 key**，一用户的 notebook 绝不与他人共账号；每 source 记 `external_ref=notebook_id`；**音频下载后立即 `delete_notebook`**。若 demo 必须共账号，显式标 CON-5③ 偏离 + DEBT 并限定即用即删。
+The active WAV is outside the durability promise and never upload-eligible.
+Only after closing and syncing the WAV and successfully committing its complete
+canonical metadata does the segment enter the durable closed set. The recorder
+writes new metadata to the temporary path, flushes and syncs it, parses it
+back, validates it against the
+finalized WAV, and promotes it only when the canonical sidecar does not exist.
+If Stop finds that no PCM buffer was admitted, the zero-data placeholder is
+removed; it is not a finalized segment and does not increment finalized or
+pending evidence counts.
+On reboot, the recovery scanner applies the same classification narrowly to a
+bare exact-name WAV: only when neither metadata form exists, `stat()` succeeds,
+and the length is exactly zero does it remove the interrupted active
+placeholder. It preserves every nonzero or size-ambiguous bare WAV. The
+recorder then performs the normal startup namespace scan; this cleanup
+neither uploads the entry nor increments finalized, pending, ACK, or cleanup
+evidence counts.
+Canonical metadata is a write-once snapshot: retry counters advance only in
+RAM and the HTTP headers, so retries never truncate, delete, or replace the
+sidecar. The metadata records run ID, index, nominal start time, byte count,
+duration, gap/overflow counters, and its initial retry count.
 
-`notebooklm-py`（Playwright+Chromium ~170MB、逆向非官方 API、限流、仅原型）跑在**与 FastAPI 隔离的专用 worker 池**（独立容器带 Chromium），`asyncio.wait_for` 硬超时 + 进程看门狗，崩溃不拖垮 API。Topic extraction 与 audio generation 不依赖跨「主题提取→音频生成」保留 notebook 会话来保证一致性；音频输入必须条件化于已接受的 `topic_id` 与 document 集合。若后续实现共享 notebook 会话，须由 T0.16 spike 验证并标注对即用即删模型的偏离。
+A short-held storage mutex protects active-path and upload-path reservations.
+No capacity check, PCM append, WAV/metadata sync or validation, file
+open/close, hashing, Wi-Fi wait, or HTTP call runs while the recorder/session
+mutex is held. The storage mutex is not held during PCM writes, WAV/metadata
+syncing and validation, hashing, Wi-Fi waits, or HTTP. Start rejects with
+`ESP_ERR_INVALID_STATE` while any segment WAV, canonical or temporary sidecar,
+or upload reservation remains. Segment filenames are index-only and the index
+resets for each accepted Start, but this gate prevents reuse while an earlier
+session still owns the namespace.
 
-### 3.4 数据模型（关键表）
+For physical timing and queue evidence, current-run lifecycle records begin
+with these stable fields:
 
-```sql
-CREATE TABLE documents (
-  id TEXT PRIMARY KEY, user_id TEXT, content_hash TEXT,    -- 入口幂等键 sha256(user+url/bytes)
-  source_type TEXT, source_ref TEXT, state TEXT, lang TEXT,
-  raw_blob_key TEXT, clean_blob_key TEXT,                  -- 对象存储 (DEBT-1: 仅 demo 上云)
-  ready_at TIMESTAMPTZ, expires_at TIMESTAMPTZ,            -- EDGE-3 候选衰减
-  purge_after TIMESTAMPTZ NOT NULL,                        -- CON-5③ 限期清理
-  origin TEXT NOT NULL DEFAULT 'track_a' CHECK (origin='track_a'),  -- ★ RULE-6 DB 级护栏
-  UNIQUE (user_id, content_hash));
-CREATE TABLE topics (id TEXT PK, user_id TEXT, title TEXT, hook TEXT, summary TEXT,
-  key_points JSONB, extracted_by TEXT, degraded BOOLEAN,
-  purge_after TIMESTAMPTZ NOT NULL,
-  origin TEXT NOT NULL DEFAULT 'track_a' CHECK (origin='track_a'));
-CREATE TABLE document_topics (document_id TEXT, topic_id TEXT,
-  purge_after TIMESTAMPTZ NOT NULL,
-  origin TEXT NOT NULL DEFAULT 'track_a' CHECK (origin='track_a'),
-  PRIMARY KEY(document_id, topic_id));
-CREATE TABLE boards (topic_id TEXT PK, blocks JSONB, state TEXT,
-  purge_after TIMESTAMPTZ NOT NULL,
-  origin TEXT NOT NULL DEFAULT 'track_a' CHECK (origin='track_a'));
-CREATE TABLE annotations (id TEXT PK, topic_id TEXT, user_id TEXT,  -- RULE-10 owner=用户本人
-  kind TEXT, anchor JSONB, text TEXT, color TEXT);        -- 高亮/备注归用户, 可 export
-CREATE TABLE audio_artifacts (topic_id TEXT PK, state TEXT, provider TEXT,
-  provider_notebook_id TEXT, mp3_blob_key TEXT, duration_seconds INT,
-  attempts INT, last_error_code TEXT,
-  purge_after TIMESTAMPTZ NOT NULL,
-  origin TEXT NOT NULL DEFAULT 'track_a' CHECK (origin='track_a'));  -- error 仅内部
-CREATE TABLE candidates (id TEXT PK, user_id TEXT, track TEXT CHECK (track IN ('A','B')), kind TEXT,
-  parent_id TEXT NULL, topic_id TEXT NULL, state TEXT, expires_at TIMESTAMPTZ,
-  purge_after TIMESTAMPTZ NOT NULL,
-  origin TEXT NOT NULL DEFAULT 'track_a',
-  CHECK ((track='A' AND kind IN ('topic_offer','audio_play') AND origin='track_a')
-      OR (track='B' AND kind='track_b_seal' AND origin='track_b')));
-CREATE TABLE audio_requests (id TEXT PK, topic_id TEXT, parent_candidate_id TEXT,
-  provider TEXT, audio_len_minutes INT, idempotency_key TEXT UNIQUE,
-  attempts INT, state TEXT, last_error_code TEXT,
-  purge_after TIMESTAMPTZ NOT NULL,
-  origin TEXT NOT NULL DEFAULT 'track_a' CHECK (origin='track_a'));
+```text
+segment_event=finalized event_monotonic_ms=<n> run_id=<id> segment_index=<n> finalized_count=<n> acked_count=<n> pending_count=<n> duration_ms=<n> data_bytes=<n>
+segment_event=acked event_monotonic_ms=<n> run_id=<id> segment_index=<n> finalized_count=<n> acked_count=<n> pending_count=<n> cleanup_complete=false
+segment_event=segment_cleanup_complete event_monotonic_ms=<n> run_id=<id> segment_index=<n>
+session_event=stop_boundary event_monotonic_ms=<n> run_id=<id> session_duration_ms=<n>
+session_event=stopped stop_monotonic_ms=<n> run_id=<id> session_duration_ms=<n> ...
 ```
 
-新增/重建的 topic-scoped 表、`document_topics`、`audio_requests` 与 `candidates` 必须继承 CON-5③/RULE-6 底座：每行有 `purge_after` 或进入 Reaper `expires_at`/TTL 路径；Track-A 专属表带 `origin='track_a'`，`candidates` 这类统一表用 `track/kind/origin` 一致性 CHECK 表达跨轨归属；纳入以 `app.tenant_id` 为上下文的基础 tenant RLS policy，strict RLS hardening 后续偿还。`audio_requests.idempotency_key` 是存储型字段，按 `parent_candidate_id` 稳定派生，不随 provider/audio_len 重算。事件 payload、`last_error_code` 与 terminal reason 只存结构化 ID、provider/error code 与参数版本，不得存原文、清洗正文、逐字稿、音频内容或近逐字片段。
+The explicit monotonic fields, captured from the same device clock, are the
+normative event times; ESP-IDF log prefixes provide a corroborating trace. The
+Stop-boundary timestamp is captured after Stop acquires the recorder/session
+lock and before finalization; its record is emitted immediately after that
+short lock is released and before the explicit writer wake. Structured counts
+are emitted only for finalized and matching-ACK events from the active run,
+with
+`pending_count = finalized_count - acked_count`; recovery ACKs from an older
+run do not mutate those counters. The cleanup record is emitted only after the
+WAV and sidecars are gone and the upload reservation is released. Consequently
+an ACK may make `pending_count` zero while `cleanup_complete=false`; that is not
+a Complete transition. `session_duration_ms` measures from immediately after
+the first WAV opens successfully through the instant Stop acquires the
+recorder/session lock, before final-partial finalization.
 
-当前 M0 seam PR 只交付 schema/contract 形状与静态契约测试；`AUDIO_REQUESTED` worker+sweeper 重驱、AC-1 `recovery_rate` dashboard、board 生成链路和真实 NotebookLM→internal LLM fallback 编排随 T0.8/T2.x 实现，不能把绿 CI 解读为这些 runtime 行为已完成。
+The writer also emits one bounded aggregate diagnostic record after each
+nonempty segment is finalized, or after a writer failure ends that segment:
 
-两阶段卡片不显示预计时长，故删除旧 `topics.est_minutes`；预计时长唯一真相源是 `PARAM-AUDIO_LEN`。若后续需要展示预计时长，渲染期读取 ParamStore；`audio_artifacts.duration_seconds` 只存生成后实际时长，不能回流为预计时长源。
-
-**入口端点** `POST /ingress/wechat`：网关验签后只做「落 raw + 计算 hash + enqueue」，**永远快速 200**（微信回调 5s 超时），真正处理全在 arq 异步进行；用户侧只见服务号一句中性回执（如「收到，稍后在空闲时递给你」），绝不报错（EDGE-5/RULE-9）。
-
-**钩子文案**（FR-A4「想了解《X》吗？」/ FR-A7「音频好了，现在听？」）由受控模板或受控 prompt 产出 + §11 话术库约束。旧设计反对把主题提取绑死在 NotebookLM 上；本 ADR 有意接受 demo 主路径使用 NotebookLM topic extraction，但必须通过 Provider 抽象、internal LLM degraded fallback、DEBT-2/R2 记账和 T0.16 spike 防止其固化为不可替换核心。
-
-### 3.5 可靠性降级阶梯（自动，无人工）
-
-主题层：`NotebookLM topic extraction` → `internal LLM degraded fallback` → `静默重试/丢弃`。fallback 只承诺可用性保底：至少产出可推送 topic 与看板；若无法复现跨文档 N:M 合并，可退化为逐文档 topic 并标记 degraded。
-
-音频层：`NotebookLM MP3` → `tts_fallback MP3 (DEGRADED)` → `看板-only / 明确终态`。音频生成只对已接受 topic 调用，失败不向用户报错，且 `AUDIO_REQUESTED` 必须恢复到 `AUDIO_READY` 或明确 terminal state。
-
-### 3.6 关键取舍
-
-| 决策 | 选择 | 理由 | 被拒 |
-|---|---|---|---|
-| 音频路径 | 看板必成、音频可降级 | NotebookLM 一挂不致 AC-1 归零；质量非成败标准(RULE-11) | 音频作为 READY 硬前置 |
-| 主题提取 | 独立可控 LLM | 钩子受 RULE-9 约束需可控 prompt；提取是关键路径需稳定 | 复用 NotebookLM mind-map artifact |
-| 队列 | arq | 全链 async-native，worker 内直接 await | Celery（async 为嫁接、重型） |
-
----
-
-## §4 轨道 B 开口循环抽取（声纹门控 → 转写 → 抽取 → 去重 → 候选缓冲）
-
-> 回答 spec §13 #4。从 IN-2 起，到「一组去重、加权、可封板的当日候选意图」就绪为止。
-
-### 4.1 管线（审计修正后的关键顺序）
-
-```
-设备/模拟器 ── IN-2 音频分段 ──► [M0] Ingest(落隔离桶, 不分析)
-   │
-   ▼ ★ 审计修正(B3/EDGE-4): 声纹门控在 STT 之前
-[M2] Voiceprint Gate(VAD切段→说话人验证)  ── foreign/uncertain → 隔离桶(不转写/不分析/不外传)
-   │ 仅 SELF 段
-   ▼
-[M1] STT Provider(abstract)  ── 转写(仅本人段), 带时间戳的 utterance
-   ▼
-[M3] Extractor(LLM, abstract) ── 滑窗批处理 → action-item JSON (FR-B2)
-   ▼
-[M4] Dedup/Merge ── L1 规范 key + L2 语义近似 (EDGE-8)
-   ▼
-[M5] Candidate Buffer(PG+Redis) ── 当日缓冲 + 衰减/过期 (EDGE-3)
-   ▼
-[M6] Seal Readiness API ── 供 §5; 空集→不推 (EDGE-7); Yes→ §7 Notion (OUT-4)
+```text
+diagnostic_event=writer_segment_timing event_monotonic_ms=<n> run_id=<id> segment_index=<n> slot_count=<n> ring_high_water_slots=<n> storage_can_accept_total_us=<n> storage_can_accept_max_us=<n> fwrite_total_us=<n> fwrite_max_us=<n> header_us=<n> flush_us=<n> fsync_us=<n> close_us=<n> metadata_us=<n> next_segment_open_us=<n> result=<esp_err> next_open_result=<esp_err|not_run>
 ```
 
-> **审计修正 B3（EDGE-4「不分析」时序）**：原先 STT→门控的顺序意味着他人语音被转写后才隔离——「转写」本身就是分析。修正为 **VAD 切段 → 声纹门控 → 仅 SELF 段进 STT**；foreign/uncertain 段直进隔离桶、**不转写**。若 provider 不支持 pre-STT 说话人验证，显式记 CON-5②/EDGE-4 偏离 DEBT，且永不持久化 foreign 转写。
+On a short `fwrite`, the writer also emits one failure-only record:
 
-### 4.2 候选状态机
-
-```
-ACTIVE ──decay<floor / TTL到期──► EXPIRED (EDGE-3, 不进封板)
-  │再次说到/merge: 刷新权重+last_seen → 留 ACTIVE
-  │Yes
-  ▼
-SEALED ──Notion写入成功──► COMMITTED
-  │写入失败/离线
-  ▼
-SEAL_PENDING ──EDGE-6 恢复后补完──► COMMITTED
-```
-`SEAL_PENDING` 必须持久化、恢复后补完（EDGE-6）；写入只在 Yes 之后（RULE-5）。
-
-### 4.3 声纹门控（与 §9 协同，阈值单源）
-
-```python
-class OwnerVerdict(Enum): SELF; OTHER; UNKNOWN
-class VoiceprintGate(Protocol):
-    async def classify(self, segment_audio_ref) -> GateResult  # {verdict, score, model_version}
-```
-- 阈值取 **§10 ParamStore 单源** `PARAM-VP_TAU_SELF / VP_TAU_FOREIGN`（修审计 M5/RULE-7：原 §4 的 0.75/0.45 与 §9 的 0.55/0.35 两套冲突 → 收敛为一对，self 偏高保守）。`score ≥ TAU_SELF → SELF`；`≤ TAU_FOREIGN → OTHER → 隔离`；之间 → UNKNOWN → **保守按 foreign 处理**。
-- **保守降级**：模型未就绪/超时/出错 → 全部 UNKNOWN → 隔离。EDGE-4 是红线，失败方向选「不分析」（宁可漏抽不可错外传）。
-
-### 4.4 抽取与去重
-
-**抽取 Prompt 契约**（System 要点）：只抽本人说出口且未闭合的待办；禁臆造/补全/评判催促（RULE-9）；无项返回空数组；只输出 JSON。Output：
-
-```jsonc
-{ "action_items":[{
-  "title":"跟财务核对那笔差旅报销", "verb":"核对", "object":"差旅报销",
-  "raw_quote":"...",                  // ★ 仅内部字段, 永不外传(RULE-6); 数据层禁入对外 payload
-  "source_utterance_ids":["utt_a"], "due_hint":"明天",  // 不解析成绝对日期, 避免臆造
-  "confidence":0.86, "is_open_loop":true }]}            // false 丢弃
+```text
+Segment fwrite failed requested_bytes=<n> returned_bytes=<n> ferror=<n> errno=<saved errno>
 ```
 
-**两级去重（EDGE-8）**：
-- **L1 规范化精确 key**：`dedup_key=sha1(normalize(verb)+"|"+normalize(object))`，normalize 去语气词、繁简归一、同义动词归并。命中→直接 merge，零模型成本，吃掉日常逐字/同义复述主体。
-- **L2 语义近似**：L1 未命中者算 `title` embedding 近邻；`cosine≥PARAM-DEDUP_SIM(0.86)`→merge；`[0.78,0.86)` 疑似区间不自动并但降权（防误并「核对报销 vs 核对预算」）。
-
-### 4.5 候选权重与衰减（EDGE-3）
-
-```
-weight(t) = base * decay(t)
-base = clamp(confidence,0.3,1) * (1 + log1p(evidence_count)*EVID_BOOST)   // 反复说→更重要
-decay(t) = 0.5^((now - last_seen_at)/PARAM-DECAY_HALFLIFE)                // 半衰期默认 6h
-```
-`weight < PARAM-WEIGHT_FLOOR` **或** `now ≥ created_at + PARAM-CAND_TTL(18h, 默认不跨业务日)` → EXPIRED。Track-A `topic_offer` 保持不跨业务日语义；`audio_play` 为支持「现在不听」后的下一合适窗口，允许跨一个业务日边界，但仍受 `created_at + PARAM-CAND_TTL` 绝对上限。早上随口一提、整天没再提的小事自然衰减掉；被反复说到的被 `evidence_count` 抵消而留住——不堆积成待办债。衰减参数取 **ParamStore 单源**（修审计：S1/S4/S5 三套衰减统一）。
-
-### 4.6 封板就绪（供 §5，FR-B3/EDGE-7）
-
-```
-GET /v1/tracks/b/seal-readiness?user_id=...&trigger=leave_desk
-→ { should_push:true, active_count:3,
-    card_text:"今天 3 个开口循环, 封板到明早第一格?",   // 取 §11 话术库, 无说教(RULE-9)
-    snapshot_id:"snap_...", items_preview:[{candidate_id,title},...] }
-```
-调用即生成**冻结快照**（按 `weight desc, created_at asc` 稳定排序定格），避免推送时与 Yes 时候选漂移；`should_push=false` 时不推（EDGE-7）；Yes 回调携 `snapshot_id` 交 §7 写 Notion（FR-B4 全自动）。
-
-> **业务日边界统一**：本系统统一以**本地 04:00** 为业务日界（修审计：S4 的 04:00 / S5 的午夜 / Notion day_bucket 三处对齐），防跨午夜封板与节流归零错位。
-
----
-
-## §5 空闲识别 / 触发 + 节流
-
-> 回答 spec §13 #5。Track-A 与 Track-B 共用的主动推送中枢。**只决定「推不推 / 推谁 / 何时推」并发事件，不渲染卡、不写 Notion。**
-
-### 5.1 总体方案
-
-- **每用户单写者 Orchestrator**：所有「是否下发卡」由单一写者串行决策，杜绝并发双卡（FR-D1）、节流双计数（FR-G2）。实现为 **per-user 分布式锁（Redis `SET NX PX` 5s）+ 短事务**，不同用户并行、同用户串行。
-- **信号驱动而非轮询**：idle 由 IN-4 事件驱动地推进 FSM；只在 `IDLE_CONFIRMED` 或冷触发命中时唤醒 Orchestrator。
-- **学习离线化**：择时 bandit 参数异步更新，决策时只读已收敛参数（详见 §6）。
-
-### 5.2 Idle FSM（带 HOLD 计时 + 硬否决）
-
-```
-IdleState: ACTIVE | SETTLING | IDLE_CONFIRMED | DND_BLOCKED | COOLDOWN_HOLD
-ACTIVE --静态条件成立(still/非驾驶 + 无对话 + 非勿扰)--> SETTLING (启 idle_hold_timer=IDLE_HOLD)
-SETTLING --计时到期且条件仍成立--> IDLE_CONFIRMED (emit idle.entered → 唤醒 Orchestrator)
-SETTLING --任一条件破坏--> ACTIVE (取消 timer, 复位不累计)        ← HOLD 必须复位而非累计
-任意态 --勿扰/驾驶/通话--> DND_BLOCKED (硬否决, Orchestrator 永不被唤醒)  ← FR-G1
-IDLE_CONFIRMED --条件破坏--> ACTIVE (若有 in-flight 卡 → ABORT 路径, EDGE-2)
-IDLE_CONFIRMED --已发卡--> COOLDOWN_HOLD (等 IN-3 或 RESP_TIMEOUT)
-```
-
-去抖：`motion_state` 用连续 N 采样一致才翻转；`in_conversation` 用 VAD 滑窗多数表决（DEBT-3 启发式）。`in_conversation` 是**纯 VAD bit，不含任何转写/语义内容**（RULE-6/CON-5 边界）。
-
-### 5.3 冷状态触发点（FR-B3，Track-B）
-
-```
-end_of_day_score = Σ wᵢ·signalᵢ  (久坐静止→持续步行 / 离开 work_geofence / 摘下or关机 / evening_window / 日历最后日程结束)
-≥ θ_eod → trigger.fired(kind=END_OF_DAY)
-```
-
-> **审计修正 M9（FR-G1 漏洞）**：END_OF_DAY **不绕过** idle 硬否决。`on_window_open` 入口对**所有触发（含 END_OF_DAY）**统一加 DND/通话/驾驶硬否决；END_OF_DAY 仅放宽 `timing_fit` 阈值（封板有时效，错过当天即流失），**绝不放宽 FR-G1 硬否决**。若收尾时刻处于通话/驾驶/勿扰，候选按 EDGE-6 保留至下次合适窗口，而非抢发。
-
-### 5.4 Orchestrator 决策环
-
-```python
-async def on_window_open(user_id, trigger):           # trigger ∈ {IDLE, END_OF_DAY}
-    async with per_user_lock(user_id, ttl=5s):        # 单写者, 保 FR-D1
-        if idle.state(user_id) in (COOLDOWN_HOLD, DND_BLOCKED): return   # ★ 所有触发统一硬否决
-        if in_call(user_id) or driving(user_id):       return           # ★ M9 修正
-        t = throttle.load(user_id)                                       # FR-G2
-        if t.last_push_at and now - t.last_push_at < t.cooldown*60: return
-        if t.daily_count_today() >= t.daily_cap:        return
-        cands = [c for c in candidate_store.active(user_id, eligible_trigger=trigger)
-                 if c.state=="pending" and now < c.expires_at]           # EDGE-1/3/8
-        if not cands:                                   return           # EDGE-3/7 空候选不推
-        ctx = context_bucket(user_id, now)                               # §6.1
-        gate = TIMING_GATE_EOD if trigger=="END_OF_DAY" else TIMING_GATE_IDLE
-        if bandit.score(user_id, ctx) < gate:           return           # 时机不佳→推迟(EDGE-3)
-        best = max(cands, key=lambda c: c.effective_priority(now))
-        if best.kind == "topic_offer":
-            card = build_card(best, push_kind="topic_offer", resp_timeout=PARAM_RESP_TIMEOUT, context_bucket=ctx)
-        elif best.kind == "audio_play":
-            card = build_card(best, push_kind="audio_play", audio_ready=True, resp_timeout=PARAM_RESP_TIMEOUT, context_bucket=ctx)
-        else:
-            card = build_card(best, push_kind="track_b_seal", resp_timeout=PARAM_RESP_TIMEOUT, context_bucket=ctx)
-        best.state = "in_flight"; throttle.record_push(user_id)
-        idle.transition(user_id, COOLDOWN_HOLD)
-        await emit("push.card", card)                   # → §2 设备
-        schedule_timeout(card.correlation_id, PARAM_RESP_TIMEOUT)        # 超时仅在无反馈时合成 NO
-```
-
-`PushCard` schema **无** `next_card / history / unread_count` 字段——RULE-3/4/FR-D2/D3 在 schema 层就不可违反（P2）。`topic_offer` 和 `audio_play` 均独立走 idle/cooldown/daily-cap；第二推不是 topic 卡后的自动续播、下一条或预问，因此不新增 RULE-2/FR-D2/RULE-4 例外。
-
-### 5.5 关键取舍
-
-| 决策 | 选择 | 理由 | 被拒 |
-|---|---|---|---|
-| idle 判定 | 带 HOLD 计时 FSM + 滞回 | 表达 PARAM-IDLE_HOLD 连续静置；抗 IN-4 噪声 | 瞬时布尔（抖动误判打扰） |
-| 并发控制 | per-user 短锁单写者 | 双卡/节流双计数须在决策时刻互斥（非落库去重） | 无锁乐观并发（第二张卡已发到设备才回滚） |
-
----
-
-## §6 反馈回写 + 择时学习（只学择时，不学内容）
-
-> 回答 spec §13 #7。
-
-### 6.1 反馈控制流
-
-```
-IN-3 (Yes/No/ABORT, correlation_id) → FeedbackSink (只发原始 feedback 事件, 不算 AC-2):
-  Yes   → 写 FEEDBACK_YES;
-          kind=topic_offer: 持久化 AUDIO_REQUESTED 并触发按需音频生成;
-          kind=audio_play: 触发播放履约;
-          kind=track_b_seal: emit fulfillment.trigger; bandit.update(ctx, +1)
-  No    → 写 FEEDBACK_NO;
-          kind=topic_offer/track_b_seal: candidate.suppress(短期TTL退避, 非永久);
-          kind=audio_play: candidate READY, 仅在 cooldown/daily cap/TTL 内有限重议
-  ABORT → 写 FEEDBACK_ABORT; 候选保留(不 suppress); bandit.update(ctx, W_ABORT)  ← EDGE-2 只调择时
-超时(无 IN-3) → 等价 No (EDGE-1); 但 ★ 仅在该 correlation_id 无任何设备反馈时由云端合成
-```
-
-> **审计修正 M3（超时 NO 单权威）**：以**设备上报**为准，云端 `schedule_timeout` 仅在到期且**未收到该 `correlation_id` 任何反馈**时合成 NO；`feedback_event.correlation_id` 唯一约束 + 先到优先后到丢弃。避免设备超时 NO 与云端合成 NO 双写污染 AC-2 分母。
-
-### 6.2 择时学习（TimingBandit · DEBT-4 实现）
-
-学习输入**只有时间情境特征**，结构上无法学内容偏好（EDGE-2/DEBT-4/N2 的硬保证）：
-
-```python
-def context_bucket(user_id, now) -> str:
-    return ":".join([weekday_or_weekend(now), hour_bucket(now),     # 无 candidate_id/track/headline/内容标签
-                     last_motion_before_idle, geofence or "unk", trigger_kind])
-# 例: "wd:6:post_walk:transit:IDLE"
-```
-
-每个 `(user_id, context_bucket)` 维护一个 Beta 分布（Thompson sampling）：决策 `score()=beta_sample(α,β)`（自带探索）；反馈 `update()`：YES→`α+=1`，No→`β+=W_NO`，ABORT→`β+=W_ABORT`（`W_ABORT < W_NO`，ABORT 只给择时弱负信号）。`α/β` 随 `last_update` 缓慢衰减（作息会变）。
-
-**为什么 Thompson/Beta-Bernoulli 而非监督分类器**：本轮 3–6 用户 × 个位数交互/天，监督模型严重欠数据必过拟合且只利用不探索；且特征一旦掺内容就滑向「学内容偏好」违 N2/EDGE-2。Thompson 冷启动稳、自带探索、**结构上只接受 context-bucket**，把红线编码进模型形状。
-
-**可降级**：`LEARNING_ENABLED=false` 时 `score()` 退化为固定时段判断——证明它是临时增益而非不可替换核心（偿付 DEBT-3/DEBT-4）。
-
-### 6.3 ABORT vs No 的处置分野（EDGE-2 核心）
-
-No → `suppress`（短期 TTL 退避，不永久；EDGE-1）；ABORT → 候选**保留可重议**，只把弱负 reward 喂给 bandit 的**择时维度**，绝不触碰内容偏好（系统压根没有内容偏好维度）。这是 EDGE-2「ABORT 只调择时、不调内容」的结构性保证。
-
----
-
-## §7 Notion 封板写入（全自动 + 幂等）
-
-> 回答 spec §13 #6。封板是 **RULE-5 唯一允许的对外动作**（写入用户自己的任务后端，低风险可逆）。
-
-### 7.1 方案：事务性 Outbox + 幂等 Upsert + 异步 worker
-
-难点不是「调一次 Notion API」，而是 **EDGE-6**：Yes 已收到但写入未完成（掉线/崩溃/Notion 5xx/限流）时，必须恢复后补完且不重复。
-
-```
-设备 Yes → POST /v1/seal/confirm
-  ① 一个 DB 事务内: 校验 seal_batch=PENDING_CONFIRM → 置 CONFIRMED → 为每 item 写 outbox(PENDING)
-  ② 提交后 enqueue arq job (快路径)
-  ③ 立即返回 202 (不等 Notion, 守 PARAM-TTD)
-arq worker notion_writer: 取 outbox → check-then-create → 回写 DONE + notion_page_id
-arq cron sweeper(30s): 捞所有 PENDING/卡住行重投 ← EDGE-6 恢复保证(不依赖 enqueue 是否成功)
-```
-
-入站确认只做一件事：把「该写」原子持久化进同一 DB 事务（batch 状态翻转 + outbox 落盘）。Notion 写入永远异步。事务提交了 sweeper 必补完；没提交就当 Yes 没收到，按设备重连补发处理。
-
-### 7.2 字段 schema 与幂等键（审计修正后）
-
-Notion Database `Open Loops 封板`，一条 action-item = 一个 page。字段：`Title`（加工后意图句，非逐字稿）、`Status`（Inbox，供用户自行流转）、`Captured At`、`Sealed At`、`Source`（固定 `open-loop`）、`Idempotency Key`、`Demo Tag`（`DEMO`，供一键清理）。**刻意不写**：无 `Transcript`/`Audio URL`/`Raw Snippet`——Notion 是第三方，只收内容层加工结果（RULE-6）。
-
-> **审计修正 M4（item 幂等独立于 batch）**：
-> - 批次级幂等键 `seal_batch_id`：挡设备重传（同 batch 重发 Yes → 命中已 CONFIRMED → 200 no-op）。
-> - **条目级幂等键 = `sha256(user_id : action_item_id : business_day)`**（**不含 `seal_batch_id`**）。使 ABORT→重弹→Yes 即便分配了新 batch 也不会重写同一 action-item。配合：§4 把已封板 item 标 `boarded`，排除出后续 batch。
-> - worker 写 Notion 前按 `Idempotency Key` query 一次（check-then-create），补 Notion「create 无幂等」；`notion_outbox.item_idempotency_key` 上 DB UNIQUE 为第一道闸；`SELECT ... FOR UPDATE SKIP LOCKED` 消除并发 TOCTOU。
-
-`backoff = min(60s, 2^attempts*2s)` + 抖动，`max_attempts=8`；令牌桶限速贴合 Notion ~3 req/s，优先 `Retry-After`。超限进 DEAD 死信 + 可观测告警，**绝不向用户报错**（EDGE-5）。
-
----
-
-## §8 MCP 续聊接口 + RULE-6 守卫
-
-> 回答 spec §13 #8。把「某主题的内容」包成独立 MCP Server 进程（`udemo-mcp`，官方 `mcp` SDK），外部 Agent 就该主题续聊（RULE-2：多轮只在外部 Agent）。
-
-### 8.1 RULE-6 硬隔离（数据分级 + 物理隔离 + 唯一出境点）
-
-最关键的不是「暴露多少」，而是 MCP **物理上拿不到原文**：
-
-| 分级 | 内容 | MCP 可见 | 落地 |
-|---|---|---|---|
-| CLASS-0 RAW | 原始录音、逐字转写、原文全文 | **绝不** | 独立 bucket，MCP 无凭证 |
-| CLASS-1 DERIVED-SENSITIVE | 含可定位原文的片段/引文/时间戳 | **绝不** | 标 `sensitive`，不进 content store |
-| CLASS-2 CONTENT | 主题、要点、看板结构、音频脚本摘要 | **可** | content store，MCP 只读这层 |
-| CLASS-3 PREFERENCE-VERDICT | 偏好裁决（最终形态） | 本轮不做 | **DEBT-6** |
-
-- MCP 进程 DB 角色**只对 content schema 有 SELECT**，对 raw bucket/transcript 表无凭证（第一道、最强防线：根本拿不到原文）。
-- **续聊只服务轨道 A**（用户转发的文章；FR-A6/旅程一第 6 步均落轨道 A）。轨道 B 录音的任何内容层只进 Notion（给用户自己），**不进 MCP**——`track!="A" → 拒绝暴露`。
-- 所有 MCP 出站经 §11 **唯一出境点** `egress_to_external()`（统一字段闸）。
-
-### 8.2 续聊形态（审计修正 M1/M2）
-
-> **审计修正 M1（RULE-1 去检索化）**：**删除 `list_topics()` 枚举接口**（可列举全部主题 = 等同可检索的记忆库，违 RULE-1）。续聊改为「**系统递出的延续**」：在用户 Yes 履约该主题时，系统向外部 Agent 投递一个**一次性续聊句柄**（短期 token，scope 仅该 `topic_id`）。`ask_about_topic` 的 `topic_id` **必须来自该下发句柄**，不可由用户/Agent 构造枚举。
-
-> **审计修正 M2（RULE-6 RAG 近逐字风险）**：`ask_about_topic` **优先非生成式**——返回预计算的 `discussion_seeds`（纯内容层）。若保留生成式，约束为 summary-level，且把 verbatim 启发式跑在**其输出**上（不只跑在存储字段上），全部经唯一出境点记录。
-
-保留的能力（均 CLASS-2、track=A、经句柄授权）：`resource topic://{id}/overview`、`resource topic://{id}/board`（不暴露用户高亮/备注，RULE-10）、`tool get_topic_brief(topic_id)`、`tool ask_about_topic(topic_id, question)`。**刻意不存在**：`get_transcript/get_recording/get_raw_source` 及任何返回原文 URL/逐字内容的接口（RULE-6 判定：接口面上不存在该能力）。
-
-> **句柄如何到达外部 Agent（旅程一第6步的可演示路径）**：用户对轨道 A 卡片 `Yes` 履约后，系统在**手机信息看板（OUT-3）**底部出示一条**一次性续聊入口**——即上述短期 token 拼成的 MCP 连接串/深链（形如 `udemo-mcp://connect?topic=<id>&grant=<token>`，或一句"在 ChatGPT/Claude 里添加此 MCP 连接续聊"的可复制串）。用户把它贴进外部 Agent 即建立到 `udemo-mcp` 的连接，`ask_about_topic` 仅接受该句柄内的 `topic_id`。**它是系统在 Yes 后递出的延续，不是可枚举/检索的入口**（守 RULE-1）；句柄一次性、短寿命、scope 仅该 topic。这把 FR-A6 从"隐含"补成端到端可走查。
-
-### 8.3 关键取舍
-
-| 决策 | 选择 | 理由 | 被拒 |
-|---|---|---|---|
-| RULE-6 防护 | 物理隔离(无 raw 凭证)为主 + 守卫为辅 | 零破例红线不能靠概率过滤；最坏 MCP 被攻陷也够不到原文 | 纯出站内容过滤（先拿原文再努力不漏） |
-| 续聊形态 | 系统下发一次性句柄 | RULE-1：续聊=递出的延续 | list_topics 枚举（等同记忆检索） |
-
----
-
-## §9 隐私实现（同意 / 声纹门控 / 隔离 / 删除 / 限期清理）
-
-> 回答 spec §13 #9。落实 CON-5、RULE-7、RULE-6、EDGE-4/9、FR-G4。总纲：本设计是 **DEBT-1（原文上云）的临时合规外壳**——把应在端侧完成的隐私裁决暂搬云端，用 Privacy Cage 包裹，确保即便原文上云仍满足 CON-5 五项；所有上云动作打 `phase=demo` 标记（AC-5）。
-
-### 9.1 隐私是一道强制网关（6 组件）
-
-- **入口铁律**：任何原始音频帧落持久化前，必先过 `Consent Gate`（同意校验）→ `Voiceprint Gate`（声纹门控，§4 已前移到 STT 前）。两道闸全过才写「可分析区」。
-- **出口铁律**：任何流向第三方的数据，必经 §11 唯一出境点（数据分类层物理拒绝 raw/transcript 出境，RULE-6）。
-- **生命周期铁律**：所有原始素材带 `tenant_id + class + expires_at`，由 `Retention Reaper` 兜底清理（CON-5③）。
-
-### 9.2 同意 FSM（RULE-7 ①，可撤回）
-
-```
-NONE --grant(手机端显式勾选+签名)--> ACTIVE --revoke/FR-G4一键停止/EDGE-9--> REVOKED
-ACTIVE --consent 版本升级--> STALE --重新同意--> ACTIVE
-REVOKED --关联删除请求--> PURGING --> PURGED
-```
-
-- **何时/如何**：首次配对强制走 consent flow；同意发生在**手机端**（设备屏受 RULE-3/8 约束不能承载长条款）；分项授权（见下）。
-- **采集授权唯一凭证**：签发短寿命签名 JWT `collection_token`（claims: `tenant_id, device_id, scopes, exp`）。设备每次上传携带；M2 校验签名 + Redis 黑名单 + `state==ACTIVE`。**这是上传音频的唯一凭据**（修审计 M7：设备自报 consent 仅遥测）。
-- **分项授权 scopes**（修审计 M·RULE-7/CON-5①，新增 location/calendar）：
-
-```jsonc
-{ "always_on_audio": true,        // always-on 录音(轨道B)
-  "forward_articles": true,       // 转发文章(轨道A)
-  "third_party_processing": true, // 允许把"我转发的原文"送 NotebookLM
-  "task_backend_write": true,     // 允许封板写 Notion
-  "location": false,              // ★ IN-4 可选增强 geofence (默认关, 绝不出境)
-  "calendar": false }             // ★ IN-4 可选增强 日历(仅布尔, 默认关)
-```
-
-- **撤回立即性**：M2 每次写盘前查 Redis `consent:{tenant}:state`（毫秒级），不只依赖 token 过期；即便设备离线没收 `STOP_CAPTURE`，云端入口也丢弃后续帧（双重保险，配合 §2.5 设备本地停采）。
-
-### 9.3 数据分类 + 隔离
-
-| class | 内容 | 可出境 | 默认 TTL |
-|---|---|---|---|
-| `raw` | 原始音频/文件、原文快照 | **否** | `PARAM-RAW_TTL`（self 短；**foreign/uncertain 切到分钟级**，修审计 M·CON-5②） |
-| `transcript` | 逐字转写、说话人分段 | **否** | `PARAM-TRANSCRIPT_TTL` |
-| `derived` | 主题/要点/看板/音频/action-items | **是**（经唯一出境点） | `PARAM-DERIVED_TTL`（demo 场次结束） |
-
-隔离：Postgres 行级 `tenant_id` + **基础 RLS**（单共享密钥，每请求 `SET app.tenant_id`）；对象存储 per-tenant 前缀。`data_assets` 表每行强制 `tenant_id, class, expires_at, speaker_label, external_ref`。
-
-> **demo 右尺度（延后偿还，非本轮强制）**：per-tenant DEK 信封加密与 strict RLS hardening 是**目标态**强隔离；本轮 3–6 用户、每场 `docker compose down -v` 即清（CON-5③），demo floor 是基础 RLS + 单共享密钥 + per-tenant 对象前缀。`data_assets` 的 `tenant_id/class/expires_at` 列约束仍由迁移强制（这是限期清理与删除定位的底座，不延后）。
-
-> **审计修正（CON-5② 旁人语音上云）**：always-on 上云本身会把旁人语音先上传才门控——这是 DEBT-1 衍生暴露面。缓解：foreign/uncertain 段 raw TTL 分钟级、SV 后最早云入口即丢、不持久化；**显式记为残留暴露面，不当作合规**。
-
-### 9.4 删除 / 清理（EDGE-9 可被确认）
-
-作业化删除 + tombstone 回执（非「直接 DELETE 完事」）：
-
-```
-deletion_jobs FSM: REQUESTED → RUNNING → VERIFIED → CONFIRMED
-触发: 用户一键删除/撤回同意 | 单条删除 | TTL 到期(Reaper) | demo 结束全清(scope=tenant_all)
+It clears `errno` immediately before the append and saves both `errno` and
+`ferror` immediately afterward. Successful batches add no per-batch log. A
+short write remains terminal: the writer does not retry a remainder, release
+the selected slots, rotate, finalize, or enqueue the unfinished WAV.
+
+After each batch's I/O, the writer samples the ring high-water value while it
+owns the recorder/session lock and immediately before a successful tail/count
+decrement; across rotation the sample remains attributed to the completed
+segment. The same post-I/O sample occurs before terminal error handling when
+the batch is not released. `slot_count` still counts PCM slots, not append
+calls. No counter or logging was added to the capture path. The capacity-query
+and append metrics are only cumulative and maximum monotonic durations for the
+segment, not per-batch records. The remaining fields time the segment's
+existing finalization stages and, for a full rotation, the existing next-file
+open.
+
+The lifecycle is **implemented in source**, including the exact Stop boundary,
+FIFO PSRAM publication/drain topology, final-partial closure, and evidence
+records. Historical corrected run `esp32s3-dev-130129668` retains its
+whole-buffer cadence, end-to-end duration, final-partial, and K4 evidence. The
+prior exact-`466c826` primary `esp32s3-dev-273453801` adds fourteen full
+10.048-second segments plus one nonempty 512 ms partial, exact ordered indexes `1..15`, a
+4 ms device/receiver duration difference, ring high-water `22/1,024`, zero
+terminal gaps or storage overflows, and K4 operator result `No findings` across
+all 14 boundaries. This passes that prior run's B1/B3/B4/B6/B7 listening and
+continuity observations and strengthens D1-D3/D5-D6/D8 and F8 support. Exact
+sample-level F8 admission-boundary proof, filesystem/power-loss durability,
+and B5's complete loaded live-task/`swdraw` procedure were open at that
+checkpoint; the later exact-`0b080e55` run establishes B5. The prior run is not
+a broader lifecycle- or demo-complete claim.
+
+## 5. Wi-Fi and sequential uploader
+
+### Wi-Fi power-save A/B — Completed / Rejected
+
+The August 7 exact-current physical runs showed long HTTP-body write stalls
+while association remained up. The approved J5 diagnostic therefore compared
+ESP-IDF 6.0.2's default `WIFI_PS_MIN_MODEM` with explicit `WIFI_PS_NONE` as the
+sole firmware variable. Both August 10 arms used USB power with the same board,
+access point, receiver endpoint, placement, and target duration. No IP, SSID,
+access-point, router, host-network, storage, segment, uploader, retry, timeout,
+or task-priority setting changed. Boot evidence confirmed power-management type
+1 for the baseline and type 0 plus the explicit experimental log for the
+candidate.
+
+| Physical result | Default `MIN_MODEM` | Experimental `NONE` |
+| --- | ---: | ---: |
+| Session duration | `1,830.646 s` | `1,842.811 s` |
+| Full segments / final partial | `182 / 1.920 s` | `183 / 4.032 s` |
+| E8 full segments passing | `160/182` | `173/183` |
+| E8 failures | `22` | `10` |
+| Finalize-to-ACK median / p95 / maximum | `3.648 / 24.266 / 37.756 s` | `3.674 / 11.646 / 27.012 s` |
+| Maximum single socket write | `32.368 s` | `22.294 s` |
+| Derived pending peak | `4` | `3` |
+| Terminal pending zero after Stop | `3.692 s` | `1.695 s` |
+| Final-partial ACK after Stop | `3.692 s` | `1.695 s` |
+
+Both arms retained exact indexes and all receiver artifacts, ended with zero
+retry, local-gap, storage-overflow, I2S-error, or recording-period disconnect
+events, and kept the receiver reachable in every one-second in-session host
+probe. Those probes establish host-to-receiver availability, not board-path
+reachability. Both final partials passed K7. Both arms failed E8 and K6; the
+candidate still contained a `22.294 s` synchronous socket write and never
+exercised the existing failure retry path because every slow request eventually
+returned `ESP_OK`.
+
+`WIFI_PS_NONE` reduced the observed severe tail in this one sequential
+comparison, but its median finalize-to-ACK time was flat, its socket-total p95
+worsened from `3.306 s` to `3.866 s`, and socket writes over one second rose
+from 21 to 35. One arm per mode cannot establish causality, and the candidate
+did not satisfy its adoption gate. Explicit `WIFI_PS_NONE` is therefore **not
+adopted**. The accepted firmware makes no `esp_wifi_set_ps()` call and retains
+ESP-IDF's default `WIFI_PS_MIN_MODEM`; E8 and K6 remain open for a deterministic
+bounded slow-operation/retry correction.
+
+### Bounded transport no-progress retry — Fault path verified / normal E8/K6 rejected
+
+The approved correction keeps the existing synchronous HTTP client and single
+priority-3 uploader. `esp_http_client_config_t.timeout_ms` changes from
+`30,000` to `5,000`. In ESP-IDF 6.0.2 this value is applied separately to
+connect and each transport poll/read/write operation. It therefore bounds one
+operation that makes no progress; it does not impose a five-second whole-POST
+deadline, and repeated partial writes can still make a request last longer.
+
+A zero-length body-write result, a negative body-write result with a socket
+timeout errno, a response-header no-data timeout, or an ACK-body no-data
+timeout becomes `ESP_ERR_TIMEOUT`. For each selected segment, its first such
+explicitly detected HTTP transport timeout uses a `1,000 ms` delay only when
+`wifi_manager_is_connected()` still reports true. The uploader records that
+policy in the existing one-per-attempt warning, closes and cleans up the failed
+HTTP client, releases and reacquires the same path reservation, and retries the
+same segment. A second timeout, any non-timeout failure, or a disconnected
+state uses the existing `5,000 ms` delay. The fast path is bounded to once per
+selected segment and never changes FIFO selection.
+
+An incomplete, oversized, embedded-NUL, trailing-garbage, or non-integral-index
+ACK body is rejected before identity matching, so a valid JSON prefix cannot
+authorize cleanup. The retry reloads and hashes the immutable durable WAV
+rather than treating the PSRAM snapshot as authoritative across attempts. The
+WAV and canonical sidecar
+remain untouched, retry/failure counters advance once, and the same-run/index
+`Upload error` latch remains until a matching checksum-bound ACK. Cleanup and
+deletion remain unreachable from the timeout path.
+
+The exact-candidate auxiliary run `esp32s3-dev-994774787` physically verified
+the body-timeout recovery path. Attempt `11.0` sent `147,456/643,116` bytes and
+returned `ESP_ERR_TIMEOUT`; the warning selected
+`retry_policy=connected_timeout_fast retry_delay_ms=1000`, and attempt `11.1`
+began about `1,004 ms` later with the same identity. It ACKed and cleaned once
+before the FIFO advanced. Capture continued, all exact indexes `1..20` and
+receiver checksums passed, the retry count was one, gap/overflow counts were
+zero, and the `2.304 s` final partial ACKed `14.289 s` after Stop. K3 differed
+by `54 ms`. This establishes fault-path retention, retry, FIFO ordering, and
+terminal drain; visual `Upload error`, repeated/offline timeout policy, K4,
+K8, and the clean normal-network gate remain unverified.
+
+It does **not** establish a strict five-second public-call bound or solve
+E8/K6. The controlled run observed successful or timed-out public write calls
+lasting `8.231-10.285 s`. After receiver reachability recovered, segment 15
+still took `25.137 s` while 102 consecutive host probes returned HTTP 200.
+Only `9/19` full segments met E8 in this intentionally impaired run, and
+pending peaked at five. The correction is therefore fault-path verified but
+provisional until a clean 30-minute normal-Wi-Fi run passes E8 and K6.
+
+The subsequent non-impaired normal-Wi-Fi run `esp32s3-dev-261994791`
+conclusively rejected that provisional latency claim before the planned
+30-minute duration. The operator began at Ready / Connected / Uploaded 0 /
+Pending 0 and stopped after `791.926 s`, once E8 and K6 had already failed. The
+run produced 78 full 10.048-second segments plus one nonempty 8.192-second
+partial. Its full-segment finalize-to-ACK distribution was `2.548 s` minimum,
+`4.340 s` median, `17.818 s` p90, `24.187 s` p95, and `27.526 s` maximum.
+Segments 57 through 65 failed E8, leaving `69/78` passes, and derived pending
+peaked at three.
+
+The sole failed attempt was segment 57 retry zero. It returned
+`ESP_ERR_TIMEOUT` after `13.106 s`; its one public body-write call returned
+zero bytes after `10.602 s`. Retry one began after the implemented one-second
+fast delay and retained the same run/index, but its successful request still
+contained a `10.435 s` public write and completed only after `14.479 s`.
+Segment 57 ACKed `27.526 s` after finalization, and the FIFO backlog caused the
+following eight full segments to fail E8. There was no recording-period Wi-Fi
+disconnect, reset, panic, I2S, writer, finalization, gap, or overflow evidence;
+all 795 in-run host-to-receiver probes were HTTP 200. This isolates the
+observed result as associated upload-path latency rather than receiver outage
+or capture loss.
+
+Retention and terminal behavior passed. Exact receiver indexes `1..79`, all
+WAV sizes/headers/metadata/SHA-256 values, and the ordered PCM concatenation
+validated. Receiver audio was `791.936 s`, a `10 ms` difference from the device
+session. Pending was zero before Stop; the 8.192-second partial ACKed `2.698 s`
+after Stop and cleaned once at `2.991 s`. K7 passed, while E8 and K6 failed.
+Receiver `proof_pass=true` is artifact-integrity evidence only. The run ended
+after 13 minutes because the failure was irreversible, so it rejects this
+candidate but does not establish a completed 30-minute soak.
+
+The current five-second build is retained as a safe same-identity retry and
+presentation fallback, not as an accepted E8/K6 correction or a Wi-Fi fix. A
+two-second value is not implied by this result: retry one's `10.435 s`
+successful write could instead become a second timeout followed by the slower
+standard delay. Testing that value would require a new idea/spec/design
+experimental decision. A strict aggregate deadline would require wider
+transport ownership than the current synchronous client and is deferred beyond
+the presentation.
+
+### Required design
+
+- ESP-IDF initializes one STA/client interface and automatically joins the
+  configured network.
+- Recording has priority over networking. A transient disconnect leaves closed
+  segments on the wear-levelled FATFS volume and does not end the session.
+- One worker uploads one segment at a time. After every queue wake or timeout,
+  it scans durable storage and selects the lowest pending segment index; the
+  queue is only a wake hint and never authorizes a later identity to overtake
+  that filesystem candidate. Normal Wi-Fi is the
+  deterministic condition in which the configured fixed same-LAN receiver is
+  continuously reachable, no impairment is intentionally induced, and the run
+  begins with zero pending segment WAVs, sidecars, temporary sidecars, or
+  upload/cleanup reservations. Under that condition, each full segment must
+  receive its matching ACK less than 10 seconds after finalization.
+- A failed request keeps the original WAV and metadata, waits briefly, and
+  retries. The active segment is never considered by the worker.
+- After reboot, the worker resumes closed segments described by durable
+  metadata.
+
+### Current implementation
+
+`wifi_manager` uses `WIFI_MODE_STA` and ESP-IDF Wi-Fi/IP events. Its
+synchronized UI status begins `Connecting`, becomes `Connected` only on
+`IP_EVENT_STA_GOT_IP`, and becomes `Offline` after incomplete configuration,
+startup/connect failure, or disconnection. Disconnects schedule reconnect
+attempts with exponential delays from 1 to 30 seconds, while the public status
+remains Offline until another IP event. The application still starts networking
+in the existing deferred priority-3 task, but initial Ready presentation and
+Start remain gated until Connected. Connectivity loss changes presentation and
+Start availability without changing recorder admission or stopping capture.
+Publication order is conservative for Start gating: GOT_IP sets the
+authoritative connected event bit before exposing `Connected`, while disconnect
+exposes `Offline` before clearing that bit. The UI-facing state therefore never
+claims Connected before IP acquisition and fails Start closed as disconnect is
+published.
+
+The uploader is one priority-3 task with an eight-entry in-memory queue used
+only as a wake hint. It waits up to 15 seconds for Wi-Fi and uses the
+implemented 5-second per-operation HTTP no-progress timeout. The first detected
+timeout for one selected segment waits 1 second when Wi-Fi still reports
+Connected; repeated timeouts, other failures, and offline states wait 5
+seconds. After either a queue receive or a one-second timeout, the worker scans
+the union of WAV, canonical metadata, and temporary-metadata names and selects
+the lowest pending index. Queue overflow is nonfatal because the durable
+filesystem scan remains authoritative; a later queued identity never bypasses
+an earlier durable one.
+
+Before hashing or transport, the filesystem-selected candidate path reserves
+the WAV name, rejects an active-path conflict, requires parseable canonical
+metadata, and verifies a finalized PCM header, block-aligned data length, and
+exact `44 + data_bytes` file size. A valid temporary sidecar is promoted only
+when canonical metadata is absent and the WAV passes the same validation.
+Invalid or ambiguous combinations are retained and reported rather than
+deleted. The scan continues to select that lowest problematic index, blocking
+higher indexes as well as a new Start until the problem is resolved.
+
+The uploader now also publishes only bounded lifecycle facts under the
+recorder mutex. Current-run finalized and matching-ACK counts retain their
+existing semantics, so `pending = finalized - matching ACKed` and excludes
+cleanup-only work. After reservation succeeds, the current-run uploader target
+identity remains published across retries and is never inferred from or set to
+the active WAV. Once the Wi-Fi wait succeeds, any retryable SHA, file,
+HTTP-client, request/response, or ACK-validation failure latches that exact
+run/index for the UI; a Wi-Fi wait that expires while disconnected does not.
+Matching-ACK handling clears only that same error and uploader-target identity,
+then cleanup retains the existing reservation until WAV/sidecar removal and an
+authoritative namespace inspection succeed. The namespace result is cached for
+the UI; no display context scans storage. Authoritative namespace scans and
+cleanup mutation are serialized under the storage mutex through their short
+recorder-cache publication, so an older Stop scan cannot overwrite a newer
+final-cleanup result.
+
+Each selected uploader attempt now emits one bounded aggregate diagnostic
+record:
+
+```text
+diagnostic_event=uploader_attempt_timing event_monotonic_ms=<n> run_id=<id> segment_index=<n> retry_number=<n> filesystem_scan_performed=<true|false> filesystem_scan_us=<n> reservation_validation_us=<n> sha256_us=<n> http_open_header_us=<n> wav_fread_total_us=<n> socket_write_total_us=<n> response_ack_read_us=<n> ack_cleanup_total_us=<n> ack_cleanup_attempts=<n> uploader_task_min_free_stack_bytes=<n> total_attempt_us=<n> result=<esp_err> socket_write_call_count=<n> socket_write_completed_bytes=<n> socket_write_max_us=<n> socket_write_over_1s_count=<n> socket_write_failed_call_ordinal=<n> socket_write_last_return=<signed n> socket_write_errno=<signed n>
 ```
 
-> **demo 右尺度（保留诚实回执，简化状态机）**：EDGE-9「删除可被确认」的承重部分是**诚实回执**（下方 M6：区分"本系统已删"与"第三方副本：成功/重试中/不可确认"）——**这部分不延后，是 RULE-7/EDGE-9 的合约底线**。但 4 态 `deletion_jobs` FSM 是目标态；**demo 可降级为 2 态**（`REQUESTED → DONE`，对本系统 DB/对象做 best-effort 删除 + 对 NotebookLM/Notion 发删除请求并如实标注"不可确认"），无需 VERIFIED/CONFIRMED 全套。第三方副本定位仍靠 `data_assets.external_ref`（保留）。
+The first attempt selected after a filesystem scan reports that scan; a retry
+reports `filesystem_scan_performed=false` and zero scan time because the
+existing worker retries its reserved identity without rescanning.
+`retry_number` is zero for the first attempt at that selected segment and
+increments after each failed uploader attempt. Snapshot-load WAV reads and
+socket writes are cumulative monotonic durations only, with no per-chunk
+records. `sha256_us` includes the single full-WAV load, hash updates, and copy
+into the PSRAM snapshot. `wav_fread_total_us` retains its established meaning
+as request-body FATFS reread time and is therefore zero with the snapshot
+design. The HTTP field covers client open and header setup, the response field
+covers response headers and matching-ACK validation, and acknowledgment cleanup
+includes all cleanup calls made without another POST. Total attempt time also
+captures time in unchanged stages such as the Wi-Fi wait and resource cleanup.
+These records do not change task priorities, Wi-Fi policy, HTTP buffers,
+chunks, timeouts or connection behavior, segment/PCM settings, uploader
+count/order, retry behavior, durability, acknowledgment cleanup, or
+storage-capacity semantics.
+`uploader_task_min_free_stack_bytes` is ESP-IDF's byte-valued task-lifetime
+minimum free stack, sampled after selection/reservation, SHA, HTTP open, body
+send, ACK parsing, and cleanup or failure release as those stages are reached.
+Every attempt, including a pre-POST failure, reports the minimum from its
+reached boundaries; there is no per-chunk stack log.
 
-> **审计修正 M6（删除回执含第三方副本状态）**：`CONFIRMED` 必须含**第三方副本删除状态**，不只重 count 本系统 DB。原文经轨道 A 进了 NotebookLM、封板进了 Notion，产生**不完全掌控的副本**：① `delete_notebook(notebook_id)` / Notion 页归档（best-effort）；② `data_assets.external_ref` 记 notebook_id/page_id 供定向删除；③ 失败进 `FAILED` 告警。回执区分「本系统已删除」与「第三方副本：成功/重试中/不可确认」。Google 无删除确认 API 时，回执写「本地已删除；第三方副本删除已请求但不可确认」，**绝不无限定地报「已删除」**。
+Each failed-attempt warning also records `retry_delay_ms` and `retry_policy`.
+`connected_timeout_fast` means the one permitted 1-second connected-timeout
+retry for that selected segment; `standard` means 5 seconds. The preceding
+aggregate record uses `result=ESP_ERR_TIMEOUT`; a body timeout also has a
+nonzero failed-call ordinal and `socket_write_last_return=0`. Response-header
+and ACK-body timeout warnings identify their stage without per-write logging.
 
-### 9.5 关键取舍
+The appended socket-write fields are a **measurement-only E8 diagnostic**.
+`socket_write_call_count` counts every existing
+`esp_http_client_write()` invocation, while
+`socket_write_completed_bytes` advances only after the existing exact-write
+success check. `socket_write_max_us` is the per-attempt maximum single-call
+duration, and `socket_write_over_1s_count` counts calls strictly longer than
+the fixed, reporting-only `1,000,000 us` threshold. These aggregates can prove
+that no call exceeded the threshold and can bound the minimum number of calls
+that contributed to an attempt's total; they cannot establish uniform or broad
+delay distribution across all calls. A zero
+`socket_write_failed_call_ordinal` means no write caused the attempt's existing
+negative-or-short failure branch; otherwise it is that one-based call number.
+`socket_write_last_return` preserves the signed result from the last attempted
+call, and `socket_write_errno` captures `errno` immediately after a negative
+return and is zero for a nonnegative return. The aggregates reuse the one
+elapsed-time sample already taken around each call and add no allocation,
+task, queue, cache, persistent state, or per-write log. They do not control a
+branch, write size, timeout, retry, connection, ordering, cleanup, UI, or
+lifecycle decision. The fields were physically populated for all eight
+successful retry-zero attempts in diagnostic run `esp32s3-dev-489208792` and
+all 22 successful retry-zero attempts across the prior exact-`466c826` primary
+and secondary runs `esp32s3-dev-273453801` and `esp32s3-dev-520476772`. The
+prior exact-`466c826` primary
+physically passed the successful snapshot transfer path, including full and
+partial request sizing, write/completed-byte accounting, and zero request-body
+FATFS reread. No attempt exercised a negative return, so negative-return
+`errno` preservation remains **Not Exercised**; retry reload, failure ordinals,
+and other induced failure behavior also remain unexercised.
 
-| 决策 | 选择 | 理由 | 被拒 |
-|---|---|---|---|
-| 声纹门控位置 | 云端 best-effort + STT 前 | CON-1 算力有限、本轮 DEBT-1 阶段；端侧 SV 超范围 | 端侧只传本人段（target 态，超 CON-1） |
-| 删除 | 作业化 + tombstone 回执 | EDGE-9 须可被确认；覆盖慢/会失败的第三方副本 | 同步硬删返回 200（无法覆盖外部副本/无凭证） |
-| 隔离 | 单库基础 RLS（单共享密钥）+ tenant 标签；per-tenant DEK 延后 | 3–6 用户、短周期；per-schema/DEK 运维成本不成比例 | per-tenant schema/库（规模化后再迁） |
+### E8 strong-RF diagnostic baseline
 
----
+The 2026-07-31 controlled run `esp32s3-dev-112042554` used the reviewed
+pre-instrumentation firmware unchanged and observed `-65 dBm` RSSI. It began
+with an empty SPIFFS segment namespace and produced ten full segments plus one
+final partial. All ten full segments exceeded the E8 latency threshold:
+finalize-to-matching-ACK latency ranged from `91.547 s` to `188.144 s`, with a
+`144.717 s` mean.
+Consecutive full-segment finalizations ranged from `23.604 s` to `26.557 s`,
+with a `24.525 s` mean, rather than remaining near `10.048 s`. Pending count
+reached 9, segment 8 required one HTTP retry, and all 11 segments eventually
+received matching ACK and cleanup events with zero reported local gaps or
+storage overflows. No Wi-Fi disconnect event appeared.
 
-## §10 关键参数落位（ParamStore）
+The receiver process remained alive and listening, but one concurrent LAN
+probe failed immediately during the segment-8 timeout; later loopback and LAN
+probes returned HTTP 200 in under `0.003 s`. Continuous receiver reachability
+is therefore not independently proven for every instant, so this trial does
+not isolate the cause to firmware, Wi-Fi, or receiver behavior. The observed
+run exceeded the latency threshold and did not maintain regular writer
+finalization, but the missing continuous-reachability precondition prevents it
+from conclusively adjudicating E8. E8 remains **Partial / Unverified**.
 
-> 回答 spec §13 #10。所有 PARAM-* 集中在单一配置面 + 热生效 + 设备下发。spec §11.2 明确「调数值不算改契约」，意味着校准频繁发生。
+The subsequent authoritative pre-batching run `esp32s3-dev-49267550` held
+`−65 dBm` RSSI and passed all 908 of 908 reachability probes. All seven full
+segments exceeded E8, and their average finalization interval was `24.468 s`.
+`fwrite` consumed 92.37% of measured writer time. All eight artifacts,
+including the final partial, received matching acknowledgments and completed
+cleanup with zero device-reported gaps, storage overflows, or upload retries.
+With continuous receiver reachability proven, that pre-batching firmware
+conclusively failed E8.
 
-### 10.1 三层结构
+The superseded 16-slot batching run `esp32s3-dev-23043921` held `−62 dBm`
+RSSI and passed all 1,762 of 1,762 reachability probes. Its first
+16-slot/65,536-byte append took `1.082373 s` and returned `ESP_FAIL`; the
+session stopped after `2.087 s` with `finalized=0`, `uploaded=0`,
+`local_gap_count=1`, and `storage_overflow_count=0`. The unfinished WAV was
+not uploaded. The failure occurred before E8 could produce a
+finalize-to-matching-ACK sample, so K5, K6, and K7 were not established; their
+timing thresholds were not measured by this run.
 
+The saved preflight SPIFFS image proved deleted-page GC exhaustion: it
+contained 26,814 deleted pages, zero allocated pages, 66 free lookup entries,
+and only four wholly free blocks. `esp_spiffs_info()` reported `used=0`
+because it counted allocated rather than deleted pages. The SPIFFS free-page
+formula yielded 36 initially usable pages. A 65,536-byte append plus one
+251-byte SPIFFS data page required 263 pages, while
+`CONFIG_SPIFFS_GC_MAX_RUNS=10` could reclaim at most another 150, for about
+186 total. The 16-slot batching implementation therefore failed physical
+verification.
+
+The authoritative eight-slot SPIFFS run `esp32s3-dev-194311676` recorded for
+`184.566 s` at `−76 dBm` RSSI while all 6,647 of 6,647 receiver-reachability
+probes passed. It produced 18 full segments and one nonempty final partial,
+with zero device-reported gaps, storage overflows, or upload retries and zero
+receiver checksum corruption, missing indexes, or duplicates. The objective
+K1-K3 measurements passed, K5 passed because matching acknowledgments arrived
+while Recording remained active, and K4 was not established because the
+ordered boundaries were not listened to.
+
+Eight-slot batching completed that sustained run without a writer failure, but
+the superseded SPIFFS implementation still failed its normal-Wi-Fi timing
+requirements. Thirteen of 18 full segments exceeded E8, with a maximum
+finalize-to-matching-ACK latency of `193.471 s`. Early full-segment cadence was
+approximately `10.042 s`, then pressure-phase cadence degraded to approximately
+`22.750 s`; ring high-water reached 732 of 1,024 slots. K6 failed with a peak
+pending count of 10 and pending zero only `157.068 s` after Stop. K7 failed
+because the final partial ACK arrived `157.068 s` after Stop and cleanup
+completed `157.918 s` after Stop. The final read-only SPIFFS image contained
+26,811 deleted entries, 69 free entries, and four wholly free blocks.
+
+The first physical FATFS run `esp32s3-dev-225302680` began on a freshly
+provisioned empty volume reporting total/free
+`7,237,632 / 7,237,632` bytes. Start was admitted and segment 1 finalized
+correctly after `10.048 s` with `643,072` PCM data bytes. About `414 ms` after
+that finalization, or `10.978 s` after Start, the priority-3 `seg_upload` task
+overflowed its fixed 8,192-byte stack before any request reached the receiver.
+All 4,071 of 4,071 authoritative reachability probes passed. The panic reboot
+then mounted the same FATFS volume as total/free `7,237,632 / 0`. Finalized
+segment 1 remained discoverable, but its full-file SHA failed on each of 31
+retries and none reached HTTP; segment 2 remained unfinished.
+
+ELF/DWARF inspection proves an uploader stack deficit: the compiled
+`upload_task` and `upload_segment_file` fixed frames nested to 6,464 bytes
+before deeper FATFS, hashing, HTTP, logging, and RTOS calls. Corruption of the
+primary FAT after the panic is a high-confidence inference from the impossible
+zero-free-cluster result and bounded pre-crash allocation. Whether the panic
+interrupted a primary-FAT erase/write or prior stack memory corruption damaged
+filesystem state is not proven without a post-crash partition image. The run
+failed E8 and K5; K6 and K7 were not established because there was no Stop
+boundary or matching ACK. It also did not establish F1/F3/F5 reboot
+durability: segment 1 was retained by name but was not fully readable after
+reboot.
+
+The checkpoint's direct stack correction reused one 2,048-byte automatic
+uploader scratch buffer sequentially for SHA reads, unchanged 2,048-byte HTTP
+body chunks, and the ACK body. That correction removed the separate SHA and
+ACK/body stack lifetimes without changing the uploader's fixed 8,192-byte
+stack, priority, protocol, ordering, retries, reservations, or cleanup. In the
+rebuilt optimized ELF, `upload_segment_file` is fully inlined into
+`upload_task`; the enclosing fixed frame is 3,808 bytes, a 2,656-byte reduction
+from the failed build's 6,464-byte nested footprint.
+The physical run below exercised SHA, POST, matching ACK, and cleanup and
+reported a minimum `uploader_task_min_free_stack_bytes` of `2,264`, passing the
+2,048-byte stack gate. It verified the stack correction but also isolated the
+next E8 failure to uploader throughput.
+
+The subsequent authoritative FATFS/uploader-stack run
+`esp32s3-dev-1831098661`, preserved under ignored evidence root
+`device-audio-segments/evidence/fatfs-e8-stackfix-20260803T034539Z`, recorded
+for `202.272 s`. The preceding association record reported `-67 dBm` RSSI, and
+no disconnect followed through final cleanup. The flashed ESP-IDF 6.0.2 image
+self-reported app version `a3a2ed8-dirty` and ELF SHA-256 prefix `aebb50bf2`;
+that dirty source state was subsequently checkpointed as `1aaac9d`. FATFS
+mounted with `7,237,632 / 7,237,632` total/free bytes. All 2,023 reachability
+probe rows from Start through Stop returned HTTP 200, as did all 2,260 rows from
+Start through final cleanup; the latter rows span 2,259 consecutive probe
+intervals. The run
+produced 20 full segments plus one `1.280 s` final partial. Receiver evidence
+contains all 21 indexes exactly once and in order, with valid checksums and
+`202.240 s` of audio. Every local artifact was acknowledgment-cleaned. Device
+and receiver evidence between Start and final cleanup report zero gaps, storage
+overflows, upload retries, terminal failures, panics, reboots, missing indexes,
+duplicates, or checksum mismatches. Twenty-one recurring HTTP-header-buffer
+messages were nonfatal: every uploader attempt completed with `ESP_OK`. The
+`32 ms` duration difference and exact index set pass the objective K1-K3
+checks; K4 listening and K9 display evidence were not recorded.
+
+The average interval between consecutive full-segment finalizations was
+`10.0766 s`, establishing that the FATFS writer kept pace with capture. K5
+passed because 14 matching ACKs preceded Stop and the operator observed the UI
+remain Recording. E8 conclusively failed: none of the 20 full segments received
+its matching ACK in less than 10 seconds after finalization. Full-segment
+finalize-to-ACK latency had a `14.946 s` minimum, `29.651 s` mean, and `57.907 s`
+maximum. Pending count peaked at 7 and returned to zero `23.429 s` after Stop,
+so K6 failed. The final partial also received its ACK `23.429 s` after Stop and
+completed cleanup `23.738 s` after Stop, so K7 failed.
+
+For the 20 full segments, the mean uploader attempt was:
+
+| Existing stage | Mean time |
+| --- | ---: |
+| Filesystem scan | `0.677 s` |
+| Reservation validation | `0.176 s` |
+| Full-file SHA-256 pass | `0.828 s` |
+| HTTP open and headers | `0.207 s` |
+| FATFS WAV reads for the request body | `3.987 s` |
+| Socket writes | `4.048 s` |
+| Matching-ACK read and validation | `0.097 s` |
+| ACK-driven local cleanup | `0.546 s` |
+| **Total attempt** | **`10.726 s`** |
+
+The maximum full-segment attempt took `21.695 s`. FATFS request-body reads and
+socket writes consumed `8.035 s` of the average attempt, so the next correction
+must narrowly reduce uploader file-I/O and transport call overhead. The writer,
+capture continuity, FATFS mount, and uploader stack are not the measured
+bottleneck in this run.
+
+The historical narrow 16 KiB-buffer correction replaced the 2,048-byte
+automatic scratch buffer with one task-lifetime 16,384-byte internal-DRAM
+allocation made before `seg_upload` starts. A 643,116-byte full WAV, including
+its 44-byte header, then required 40 application-level `fread()` calls in each
+of the SHA and request-body passes and 40 top-level
+`esp_http_client_write()` calls, instead of 315 of each with the 2,048-byte
+buffer. The same internal allocation remained bounded to a 2,048-byte ACK and
+was explicitly NUL-terminated after receipt. In that optimized ESP-IDF 6.0.2
+ELF, `upload_segment_file` remained inlined into `upload_task`; the enclosing
+fixed frame was 2,064 bytes, 1,744 bytes smaller than the checkpoint frame of
+3,808 bytes. The historical correction and the single E8-pass run below remain
+valid evidence for that earlier firmware, without implying repeatability.
+
+The current correction retains that 16,384-byte internal scratch and adds one
+task-lifetime PSRAM snapshot whose capacity is derived from configuration with
+wide compile-time arithmetic:
+
+```text
+target PCM = CONFIG_AUDIO_SEGMENT_SECONDS * 64,000
+maximum normal PCM = ceil(target PCM / 4,096) * 4,096
+snapshot capacity = 44 + maximum normal PCM
 ```
-[持久层] Postgres runtime_param (唯一事实源, append-only 版本化, 每次改值 INSERT 新版本行)
-[缓存层] Redis param:current (热读, 全 worker 共享) + pub/sub param:changed 失效广播
-[下发层] 云端: FastAPI 依赖注入 get_params() 进程内 5s TTL 缓存
-        设备: 仅下发 RESP_TIMEOUT/TTD 两个本地判定参数, 经 device-config, 落 NVS, 断网离线判定
+
+For the agreed 10-second configuration, those values are 640,000 bytes,
+643,072 bytes, and 643,116 bytes. Compile-time assertions require the target,
+WAV uint32 fields, `size_t`, and the HTTP client's signed `int` content length
+to fit. A finalized file whose metadata or actual length exceeds the bound is
+retained unchanged as the lowest-index namespace blocker; it is never
+truncated, deleted, skipped, partially uploaded, or sent through the former
+streaming path.
+
+After reservation validation, every POST attempt opens the finalized WAV for
+one bounded full-file pass. Each at-most-16,384-byte read updates SHA-256 and
+copies the same bytes into the correct PSRAM offset. The file must provide
+exactly `44 + data_bytes` bytes without stream or close error and is closed
+before HTTP initialization. The immutable snapshot is then copied a bounded
+slice at a time into the internal scratch for the unchanged
+`esp_http_client_write()` call. A current full WAV therefore remains one POST
+with content length 643,116 bytes, 40 top-level writes, and 643,116 completed
+bytes on exact success, but it has no request-body FATFS reread. Every failed
+POST or released/reacquired reservation reloads and re-hashes the file; stale
+snapshot contents are never trusted across attempts. ACK parsing continues to
+use only the internal scratch.
+
+The Start capacity probe retains its preceding 2,048-byte requirement under a
+separate constant. HTTP settings, receiver and metadata contract, FIFO
+selection, active-WAV exclusion, reservation validation, retry identity,
+matching-ACK validation, and ACK-driven cleanup are unchanged. The task-lifetime
+snapshot is allocated only with 8-bit PSRAM capability, without DMA or an
+internal/default-memory fallback, after the existing 4 MiB capture ring and
+capture-critical objects exist. Scratch, snapshot, or task-creation failure
+frees every allocation from that startup attempt, clears the context, leaves
+the uploader unstarted, and does not touch pending artifacts. No per-attempt
+allocation, second task, queue, protocol, or fallback path is added. The
+correction is implemented and physically passed E8, K6, and J5 for this
+bounded, measurement-authorized snapshot change in the prior exact-`466c826`
+primary run `esp32s3-dev-273453801`. Both the 16,384-byte scratch and
+643,116-byte snapshot
+allocations succeeded after the capture-critical 4 MiB ring existed. The
+successful retry-zero transfer path passed physically; retry reload,
+negative-return `errno` capture, failure ordinal behavior, allocation failure,
+oversized-file blocking, and induced failure paths were not exercised. That
+prior run did not establish B5 because it lacked complete live-task topology,
+including live `swdraw` evidence. The later exact-`0b080e55` loaded regression
+recorded in Section 9 supplies that census and establishes B5 for that exact
+checkpoint without changing these failure-path qualifications.
+
+Measured after uploader startup, internal free/largest heap was
+`113,499 / 63,488` bytes and PSRAM free/largest was
+`2,070,544 / 2,064,384` bytes; after primary Recording began those values were
+`104,031 / 63,488` and `2,070,544 / 2,064,384` bytes. These measurements show
+successful scratch/snapshot allocation with remaining headroom for this run.
+They are not an arbitrary heap threshold or a broad memory-safety guarantee.
+
+The closed-file and retry paths and the 8-slot/32,768-byte writer bound remain
+**implemented in source**. With no ring wrap and successful full-batch capacity
+checks, a normal full segment uses nineteen 8-slot direct PSRAM appends and one
+5-slot boundary remainder. The separate 65,536-byte storage reserve is
+unchanged. Replacing SPIFFS with one wear-levelled FATFS volume was the
+preceding storage correction. The current snapshot change alters neither that
+batching state machine nor the writer.
+
+### E8 16 KiB uploader-buffer physical verification
+
+The authoritative corrected run is `esp32s3-dev-130129668`, preserved under
+ignored evidence root
+`device-audio-segments/evidence/fatfs-e8-bufferfix-20260803T071319Z`. The
+app-only image self-reported ESP-IDF 6.0.2, app version `cee933c-dirty`, and ELF
+SHA-256 prefix `ab94f2f93`; the evidence identity records full ELF SHA-256
+`ab94f2f93351c92a5e1ad0024ae1806c199d310707d2d6312463b0d160b7e134`.
+The app-only flash did not write the storage partition. The run began with an
+empty FATFS segment namespace reporting `7,237,632 / 7,237,632` total/free
+bytes. The association record reported approximately `-74 dBm` RSSI, no
+disconnect followed through final cleanup, and all 2,422 of 2,422 run-window
+receiver-reachability probes returned HTTP 200.
+
+The session lasted `239.569 s` and produced 23 full 10.048-second segments plus
+one nonempty final partial. Every full segment passed E8: same-run/index
+finalize-to-matching-ACK latency had a `4.821 s` minimum, `7.099696 s` mean,
+and `8.123 s` maximum. The maximum leaves only `1.877 s` below the strict
+10-second threshold, so this single normal-Wi-Fi run verifies the correction
+for E8 but does not establish repeatability under other RF, receiver, storage,
+or network conditions.
+
+For the 23 full segments, the corrected uploader timings were:
+
+| Existing stage | Mean time |
+| --- | ---: |
+| Filesystem scan | `0.000298 s` |
+| Reservation validation | `0.002584 s` |
+| Full-file SHA-256 pass | `1.823700 s` |
+| HTTP open and headers | `0.012080 s` |
+| FATFS WAV reads for the request body | `3.733133 s` |
+| Socket writes | `1.305727 s` |
+| Matching-ACK read and validation | `0.036829 s` |
+| ACK-driven local cleanup | `0.841260 s` |
+| **Total attempt** | **`7.941675 s`** |
+
+Full-segment attempt time had a `5.633078 s` minimum, `7.941675 s` mean, and
+`8.977948 s` maximum. Relative to the preceding checkpoint, mean request-body
+FATFS reads plus socket writes fell from `8.035 s` (`3.987 s` + `4.048 s`) to
+`5.038860 s`, mean total attempt fell from `10.726 s` to `7.941675 s`, and mean
+E8 finalize-to-ACK latency fell from `29.651 s` to `7.099696 s`. The runs used
+different observed RF conditions, so these comparisons describe the measured
+end-to-end change; they do not isolate a universal buffer-only speedup.
+
+Uploader allocation and every SHA, POST, ACK, and cleanup path completed. All
+24 attempts returned `ESP_OK` with `retry_number=0`, one attempt per index, and
+the task-lifetime minimum free stack was `4,188` bytes, above the required
+2,048-byte gate. Internal-free-heap diagnostics recorded `133,299` bytes after
+Wi-Fi start, `108,331` bytes after uploader start, and `104,751` bytes after
+recording began. These are diagnostics only; no new heap threshold is inferred.
+The run emitted 24 `HTTP_HEADER: Buffer length is small to fit all the headers`
+messages. They are retained as a nonblocking observation because all 24
+attempts still received matching ACKs, cleaned up, and completed without retry.
+
+Writer finalization cadence had a `9.767 s` minimum, `10.048227 s` mean, and
+`10.230 s` maximum; ring high-water was 22 of 1,024 slots. The same-run writer
+and uploader diagnostics reported no failed result, and the run window had no
+panic, reboot, disconnect, or I2S, capture, recorder, writer, storage, or ring
+failure pattern. Terminal `local_gap_count`, `storage_overflow_count`, and
+upload retries were all zero. This is strong run-scoped B5 support, but complete
+B5 was not established by this historical run because the required live
+task-list inspection and combined loaded live-task/K4 procedure were not
+recorded as its final B5 check.
+
+Receiver evidence contains 24 WAVs, 24 per-segment summaries, and `summary.json`.
+Indexes are exactly 1 through 24 with no missing or duplicate index; every
+checksum matches; every WAV is uncompressed 16 kHz, 16-bit, two-channel PCM;
+and receiver `proof_pass` is true. Receiver PCM totals `239.552 s`, only `17 ms`
+from the device session duration. K1-K3 therefore pass for this run. K5 passes
+because ACKs for indexes 1 through 23 preceded Stop while later segments kept
+finalizing, and the operator explicitly confirmed that the awake display showed
+`Recording` immediately before the Stop tap and changed to `Stopped` only after
+that tap. K6 passes with derived pending count matching every event, peaking at
+1, and returning to zero `2.370 s` after Stop. K7 passes: final partial index 24
+contains `8.448 s` / `540,672` PCM bytes, finalized `1.090 s` after Stop,
+received its matching ACK `2.370 s` after Stop, and completed cleanup `2.633 s`
+after Stop.
+
+For K4, the derived `k4-lossless-concatenation.wav` is uncompressed 16 kHz,
+16-bit, two-channel PCM with `3,832,832` frames, `15,331,328` decoded PCM
+bytes, and a `239.552 s` duration. Its decoded PCM SHA-256
+`ce0f3c0adb600e0fb16bb26656e331520f99055b1ddac6dad55b0fbb41eaf4de`
+exactly matches the ordered decoded PCM from source indexes 1 through 24. The
+operator listened across every one of the 23 boundaries and reported `No
+findings`: no obvious gap, corruption, or repetition, and no findings for B1,
+B3, B4, B6, or B7. The derived WAV container SHA-256 is
+`126d9921dd47145b604bcbdc6dcb42e36a22edbc152cdd92afc1d03372c0f05b`.
+It remains excluded from the evidence manifest because it is a derived
+listening artifact; the sanitized validation and observation record is sealed
+instead, while the original receiver WAVs remain sealed.
+
+The evidence was initially sealed with a passing manifest. During a later
+operator listening workflow the receiver artifacts were moved out and the
+evidence root temporarily disappeared. After the non-receiver evidence was
+restored, each of the 49 surviving receiver files matched its original manifest
+hash before being copied back; the untouched original 58-entry manifest then
+passed before the K5 operator observation was added, and the final 59-entry
+manifest passed. The K4 operator observation and validation record then became
+the sixtieth sealed entry, and the final 60-entry manifest passes. This content
+integrity is sufficient for engineering
+acceptance of the run, but the temporary movement means custody is not an
+uninterrupted forensic chain. The operator-created joined MP3 and derived
+lossless joined WAV are excluded from the evidence bundle.
+
+This evidence step traces primarily to E8 and passes that requirement for the
+corrected run. It supplies supporting physical evidence for E5, J4, and J5 and
+run-scoped support for B5, but does not independently close those wider
+requirements. K8 outage/catch-up, K9 sleep/double-tap/count
+verification, F1/F3/F5 durability, the remaining normative gaps, and the
+overall demo-completion gate remain open. Historical failed-run evidence
+remains preserved in ignored evidence directories, and the lowest-index
+selection rule remains implemented in source.
+
+### Pre-label UI-lifecycle run and corrective status
+
+The pre-correction clean-HEAD run `esp32s3-dev-430086770`, preserved under
+ignored evidence root
+`device-audio-segments/evidence/ui-lifecycle-20260805T014855Z`, used an
+ESP-IDF 6.0.2 build of commit `7c683ae`. Ordinary flash excluded the storage
+partition, and the run began with an empty FATFS namespace reporting
+`7,237,632 / 7,237,632` total/free bytes. The session stopped automatically
+after `121.487 s` and produced twelve full 10.048-second segments plus one
+64 ms partial. Finalize, matching-ACK, cleanup, receiver, and checksum evidence
+contains exactly indexes 1 through 13, with no missing or duplicate artifact.
+
+This run failed B5 and E8. None of its twelve full segments met E8, pending
+count peaked at 12, and the automatic Stop boundary did not reach pending zero
+until `219.695 s` later, so K6 failed. Terminal `local_gap_count=1` and
+`storage_overflow_count=1`. Three separate queue-full warnings occurred; the
+value 2 was only the recorder-error snapshot logged before segment 13
+finalized, not the terminal queue-overflow count. K1, K2, K3, and K5 passed for
+this run. K4 and K9 were not established, K8 remains explicitly deferred, and
+the requested primary lifecycle failed.
+
+K7 is **Not Established** for this run because the required operator Stop did
+not occur. The final partial's matching ACK and pending-zero transition
+`219.695 s` after the automatic boundary is adverse diagnostic evidence, not a
+formal K7 sample.
+
+The observed failure chain begins before FIFO backlog can explain the
+regression: segment 1's first attempt took `77.997 s`, including `68.082 s` in
+socket writes, versus the historical corrected-run full-segment mean of
+`1.306 s` in socket writes. Backlog then accumulated until the FATFS reserve
+check rejected a write with `ESP_ERR_NO_MEM`. The PSRAM ring did not fill
+(`24 / 1,024` slots high-water), and writer cadence remained approximately
+`10.052 s`. Small reachability probes establish endpoint liveness only; they
+do not exclude bulk TCP loss or retransmission, receiver-window stalls, or
+slow receiver body consumption. The underlying cause of the socket-write
+delay remains unresolved.
+
+The automatic storage-exhaustion path gives run-scoped physical support for
+F6: capture halted visibly, and every finalized segment was preserved through
+matching ACK and cleanup. This was not a clean or gap-free Stop because B5
+failed. F1 remains partial, F2 passed for this run, and F5 gains run-scoped
+no-loss support while remaining incomplete for wider power-loss and filesystem
+durability.
+
+Historical run `esp32s3-dev-130129668` remains valid E8 evidence for its
+earlier firmware, but it does not verify commit `7c683ae` or the new
+change-sensitive label update. The label guard remains **Implemented /
+Unverified** as a throughput remediation and was physically loaded in
+`esp32s3-dev-498737775`. That run passed 0 of 9 full segments for E8, B5
+remained Not Established, and the run established neither an E8 improvement
+nor a B5/E8 correction. Redundant LVGL invalidation is not the current leading
+explanation, although any smaller LVGL contribution remains unresolved. The
+later socket-diagnostic run physically populated the per-write aggregates;
+their limited distribution conclusions are recorded below.
+
+### Post-label UI-lifecycle rerun
+
+The post-label rerun `esp32s3-dev-498737775` is a valid failed diagnostic run,
+preserved under ignored evidence root
+`device-audio-segments/evidence/ui-label-rerun-20260805T055239Z`. It used clean
+firmware identity `5d8b2df`, ESP-IDF 6.0.2, and the ESP32-S3 target. Evidence
+identifies the ELF as SHA-256
+`61d73dd4f9516634dcff16310ee93e49edd46f4e6ba628e956db49da3a69f60a`
+with an exact embedded-hash match, and the application BIN as SHA-256
+`432e67dee98a53c4c5244c923d3b893b2403d48711e45964ccbcca94ec0370cc`;
+the embedded image checksum and validation hash are valid. Sanitized provenance
+attests that exactly one top-level `idf.py flash` invocation occurred.
+Separately, the captured expanded flash log directly shows writes only at
+`0x0`, `0x8000`, and `0x10000`, and contains no write to the storage offset
+`0x810000`; that log does not independently prove the top-level invocation
+count.
+
+The sanitized serial capture includes a `USB_UART_CHIP_RESET` while the old
+firmware was still loaded before the candidate flash. The defensible reset
+claim is therefore zero reset or reboot from the candidate Start through final
+cleanup, not zero reset across the entire evidence capture. The 51-entry
+public manifest verifies with digest
+`cd44b4215544433995d6093885ba16faa4c465fd5e01c84fa8672a14ddc6d90f`.
+Its secret scan processed the 50 public inputs that existed before sealing;
+the generated scan output became the fifty-first manifest entry, and the
+manifest plus post-seal verification necessarily followed. This sequence does
+not establish secret exposure and the sealed evidence remains unchanged.
+
+The operator Stop boundary was `99.462 s`, with pending count 9. Finalizing the
+nonempty partial then raised pending to 10. That Stop occurred `78.508 s` after
+the first E8 deadline and `68.494 s` after pending first reached 3, so it was
+materially late relative to this run's explicit safety instruction and is not
+an unqualified prompt-compliant safety Stop. The requested primary lifecycle
+failed. The session produced full indexes 1 through 9 at `10.048 s` each and a
+`9.024 s` final partial at index 10. Finalize, ACK, cleanup, receiver, and
+checksum evidence contains exact FIFO indexes 1 through 10 with zero missing,
+duplicate, reordered, or checksum-invalid artifact. Receiver PCM totals
+`99.456 s`, a `6 ms` difference from the device duration. Terminal
+`local_gap_count/storage_overflow_count` is `0/0`; mean full-segment writer
+cadence is `10.042250 s`; ring high-water is `21/1,024`; the uploader minimum
+free stack is `4,116` bytes; and K4 listening found no issue at any of the nine
+boundaries.
+
+No ACK preceded Stop. Pending peaked at 10, reached zero `120.266 s` after
+Stop, and final cleanup completed `120.587 s` after Stop. The final partial's
+matching ACK was also `120.266 s` after Stop. Every one of the nine full
+finalize-to-ACK samples failed E8, with `125.544 / 159.068444 / 192.588 s`
+minimum/mean/maximum. Rapid service after reassociation is attempt-time
+evidence only; it does not convert any actual finalize-to-ACK sample into an
+E8 pass.
+
+Segment 1 establishes the sequential head-of-line mechanism. Retry 0 spent
+`70.629252 s` in socket writes and `74.440199 s` total before `ESP_FAIL`;
+retry 1 spent `66.653468 s` and `81.496604 s`; retry 2 spent `19.939584 s` and
+`20.068772 s`. A natural Wi-Fi disconnect occurred during retry 2. Retry 3,
+after reassociation to another BSSID and channel, spent `1.387340 s` in socket
+writes and `1.840008 s` total before `ESP_OK`; later indexes completed rapidly
+once dispatched. The established proximate mechanism is sequential
+head-of-line blocking behind segment 1's failed or stalled socket-write
+attempts.
+
+Recovery immediately after disconnect and reassociation strongly correlates
+link/connection state with recovery, but BSSID, channel, TCP connection,
+elapsed interference, and network-stack state changed together. The earlier
+`7c683ae` run also stalled at `-67 dBm` and later recovered without a
+disconnect. Small receiver-host probes establish receiver-process liveness
+only; they do not exercise the ESP32 association or a 643 KiB POST. A lingering
+request that ended with a shutdown-time HTTP 500 is consistent with an
+incomplete body but does not identify why delivery stopped. There are no
+packet, TCP-window, or body-arrival measurements. RF packet loss, MAC
+retransmissions, a specific channel, receiver backpressure, and LVGL contention
+therefore remain hypotheses rather than established root causes. The label
+guard was physically loaded, but it established neither an E8 improvement nor
+a throughput fix; whether it made a smaller causal contribution is neither
+proven nor disproven.
+
+The adjudicated run results are:
+
+| Result | Requirements or gates |
+| --- | --- |
+| **Pass** | E3, E7, F2, G4, G7, K2, K3, K4, uploader stack gate |
+| **Pass with qualification** | E5 only because active socket-write work overlapped continued recording; F1/F5 only as run-scoped retention/no-loss support |
+| **Fail** | E8, K1, K5, K6, K7, requested primary lifecycle |
+| **Not Established** | B5, E9, F6, G3, G5, G6, G9, K8, K9, conditional second session |
+
+E5 and K5 are intentionally different: active socket-write work overlapped
+continued recording and finalization, supporting E5, but no matching ACK
+arrived before Stop, so K5 failed. G7 has run-scoped support from exact ACK and
+cleanup-complete events plus the firmware's authoritative Complete gate and
+the observed Complete screen; it is not a separate filesystem namespace
+inspection. `Upload error` was visually reported after Stop and absent after
+the final drain, but continuous visual persistence through the exact matching
+ACK was not observed, so E9 and G5 remain Not Established. The conditional
+second session was not run because this run's explicit authorization
+conditions failed; this is not a general AGENTS/spec requirement that a
+primary run must be clean.
+
+### Socket-write diagnostic run and snapshot motivation
+
+The authoritative sanitized diagnostic is
+`device-audio-segments/evidence/socket-write-diagnostic-20260805T084432Z` for
+run `esp32s3-dev-489208792`. Its sealed 42-entry manifest verifies completely
+with SHA-256
+`57409f6a8eeef250b165b5e5fb8837d200a3148c8d22e44d98c933a14d56186f`.
+This preserved bundle is the provenance source for the adjudication below; it
+was not modified or regenerated by the snapshot implementation step.
+
+The session delivered seven full segments and one nonempty 4.288-second final
+partial. Device lifecycle, receiver, and cleanup records contain exact FIFO
+indexes 1 through 8. All eight attempts succeeded at retry zero and every
+segment received a matching ACK and cleanup event. The uploader task-lifetime
+minimum free stack was 3,892 bytes. Device records report zero local gaps and
+zero storage overflows, and there was no Wi-Fi disconnect, panic, or reset from
+Start through final cleanup. K4 listening was reported by the operator with no
+findings. Eight nonfatal error-level `HTTP_HEADER` small-buffer messages were
+observed even though every attempt returned `ESP_OK` and received its matching
+ACK.
+
+E8 nevertheless failed: only one of seven full segments received its matching
+ACK in less than 10 seconds. The seven full finalize-to-ACK intervals were
+10.476, 15.801, 21.296, 25.751, 25.675, 17.859, and 9.986 seconds. Across all
+seven full segments, the current means were:
+
+| Existing stage | Mean time |
+| --- | ---: |
+| Filesystem scan | `1.586676 s` |
+| Reservation validation | `1.086702 s` |
+| SHA/full-file read | `1.056010 s` |
+| FATFS request-body reread | `3.248594 s` |
+| Socket writes | `1.979499 s` |
+| ACK-driven local cleanup | `0.652623 s` |
+| **Total attempt** | **`10.111888 s`** |
+
+The recording-correlated contrast is stronger than the seven-segment mean. For
+recording indexes 1 through 4, filesystem scan, reservation, SHA/read, and
+request-body reread averaged `2.005473 s`, `1.766399 s`, `1.203408 s`, and
+`5.374164 s`, respectively: `10.349445 s` combined. Socket writes averaged
+`2.270672 s`, pre-ACK service averaged `13.303 s`, and total including cleanup
+averaged `14.227071 s`. For full indexes 6 and 7, whose complete service was
+after Stop, the combined filesystem-oriented mean was `0.132064 s`, socket
+writes averaged `1.676162 s`, pre-ACK service averaged `2.040 s`, and total
+including cleanup averaged `2.340073 s`.
+
+This establishes recording-correlated wall-clock inflation in uploader
+filesystem stages, but it does not distinguish FATFS/internal-flash
+serialization from preemption by the priority-5 writer and therefore does not
+prove a low-level root cause. Conditionally subtracting only the measured
+second request-body read from the recording indexes 1 through 4 projects
+pre-ACK service near `7.929 s` and total service near `8.853 s`. That is only
+arithmetic motivation for the snapshot experiment: it excludes the new memory
+copy, run-to-run timing variation, allocation behavior, and physical
+confirmation.
+
+The socket aggregates prove that no top-level write call exceeded one second
+and provide a per-attempt maximum; they do not prove a uniform or broadly
+distributed delay across all calls. For slow attempts 1 through 4, the maximum
+individual call ranged from 195.4 to 713.7 ms, while the lower-bound numbers of
+calls contributing to each total were 8, 8, 4, and 10. Because every attempt
+succeeded at retry zero, negative-return `errno` preservation was **Not
+Exercised**.
+
+Pending count reached 3 and had already failed K6 23.599 seconds before Stop.
+The late Stop allowed the peak to rise to 4; it did not cause the initial K6
+failure. All eight segments nevertheless drained and cleaned safely after
+Stop: pending reached zero after 7.745 seconds and final cleanup completed after
+8.063 seconds. The final partial therefore passed K7 while the peak condition
+made K6 fail.
+
+The run-level adjudication is:
+
+| Result | Requirements or gates |
+| --- | --- |
+| **Pass** | E5, E7, F2, K2, K3, K4, K5, K7, uploader stack gate, and applicable socket-field population/invariants |
+| **Pass with qualification** | F1 and F5 only as run-scoped retention/no-loss support |
+| **Fail** | E8, K6, and the safe bounded-backlog objective |
+| **Not Established / out of scope** | B5, K1, K8, K9, recovery/fault injection, second session, and overall demo completion |
+
+This run motivates the bounded snapshot correction but does not physically
+verify it and does not establish B5, J5, E8, K6, or overall completion.
+
+### Prior exact-`466c826` PSRAM snapshot physical verification
+
+The authoritative evidence for the prior firmware checkpoint is the package
+`device-audio-segments/evidence/psram-snapshot-primary-20260806T015329Z`.
+It covers an exact physical build of commit
+`466c826e1d8d39e4c085639d2ac7eae9602b036a` for ESP-IDF 6.0.2 and ESP32-S3.
+The ELF SHA-256 is
+`9e99c809750762a0d56ef80dffadfc307c9184c19d3707dd3db1aaf390c18998`,
+and the application BIN SHA-256 is
+`1684c6af2c42cb115d846b11ad950729cb22f0bb947168ec7ca2066d0e85a579`.
+One captured ordinary flash wrote only offsets `0x0`, `0x8000`, and `0x10000`;
+no logged write occurred at storage offset `0x810000`. The no-second-flash
+statement rests on sanitized provenance/operator attestation together with
+that single captured flash action, rather than on the expanded flash log alone.
+The sanitized manifest contains 79 entries, verifies fully, and has SHA-256
+`cb12e765c1f3237a3a67c49cf861ea2c412389baf9879a8e29a00364f412583a`.
+
+#### Prior exact-`466c826` primary normal-Wi-Fi run
+
+The prior exact-`466c826` primary run `esp32s3-dev-273453801` recorded for
+`141,180 ms`. Receiver PCM
+duration was `141,184 ms`, a `4 ms` difference. It produced fourteen full
+10.048-second segments and one nonempty 512 ms partial. Device finalize,
+matching-ACK, cleanup, receiver WAV, per-segment receiver-summary, and terminal
+receiver-summary indexes were independently exactly `1..15`, with zero missing,
+duplicate, reordered, or checksum-invalid artifacts.
+
+All fourteen full segments passed E8. Finalize-to-matching-ACK latency had
+`2,808 / 4,079.786 / 7,495 ms` minimum/mean/maximum. Derived pending count
+matched every structured transition, peaked at 2, reached zero `8,845 ms`
+after Stop, and reached final cleanup `9,116 ms` after Stop. The nonempty final
+partial received its matching ACK at that same `8,845 ms` Stop-relative point.
+Uploader minimum free stack was `4,188` bytes, ring high-water was
+`22/1,024`, and terminal local-gap and storage-overflow counts were both zero.
+
+No recording-through-cleanup Wi-Fi disconnect, panic, reset/reboot, retry,
+capture failure, writer failure, or allocation failure was observed. All 5,417
+sampled receiver-reachability probes across the evidence capture passed; this
+is strong sampled reachability evidence, not a claim of literal continuous
+reachability at every instant. Closed-segment ACKs overlapped continued capture,
+and exact FIFO order was retained. The operator listened across all 14 ordered
+boundaries and reported exactly `No findings`. K1-K7 and K9 passed for the
+primary run.
+
+The display passed the controlled sleep/wake procedure: while Recording it
+slept, one double-tap woke it without a Start or Stop action, and the refreshed
+Recording screen showed the structured Uploaded/Pending counts `7/0`. The
+primary later reached cleanup-gated Complete `15/0` with Start enabled and no
+error. This passes G4, G7 run-scoped, and G8/K9; controlled Offline presentation
+for the incomplete G3 requirement and the intermediate G6
+`Stopped · finalizing` presentation were not exercised.
+
+#### Snapshot transfer boundary and causal comparison
+
+Every full WAV and request body was exactly `643,116` bytes. Every full request
+used 40 top-level writes, completed exactly `643,116` bytes, and reported
+request-body `wav_fread_total_us=0`. The `32,812`-byte final partial used three
+writes and completed exactly `32,812` bytes, also with zero request-body FATFS
+reread. Both the task-lifetime scratch and snapshot allocations succeeded with
+the measured headroom recorded above. Across primary and secondary runs, all
+22 POST attempts succeeded on retry 0.
+
+The successful retry-zero snapshot transfer path passed physically. Retry
+reload, negative-return `errno` capture, failure ordinal behavior, allocation
+failure, oversized-file blocking, and induced failure paths were not exercised.
+This is not a verified software guarantee for those unexercised paths and is
+not a broad claim that the implementation is memory safe or meets every
+operational requirement.
+
+The direct before/after comparison is:
+
+| Measurement | Diagnostic `esp32s3-dev-489208792` | Prior exact-`466c826` primary full segments |
+| --- | ---: | ---: |
+| E8 samples passing | `1/7` | `14/14` |
+| Mean finalize-to-ACK latency | `18.120571 s` | `4.079786 s` |
+| Mean sole load/hash/PSRAM-copy stage | Not applicable; the older path reread the body | `1.750184 s` |
+| Mean request-body FATFS reread | `3.248594 s` | `0 s` |
+| Mean socket-write time | `1.979499 s` | `2.174765 s` |
+| Mean total attempt | `10.111888 s` | `5.015996 s` |
+| Pending peak | `4` | `2` |
+
+Eliminating the second FATFS request-body pass was a material proximate
+correction for the observed normal-Wi-Fi backlog. The comparison does not
+isolate a deeper FATFS-lock, scheduler, RF, TCP-window, receiver-backpressure,
+LVGL, or network-stack root cause. Socket work remained material: primary
+indexes 5 and 6 each contained one top-level write over one second,
+approximately `1.523 s` and `1.502 s`. The run therefore was not free of socket
+stalls, and the complete improvement cannot be attributed to one proven
+low-level cause. The successful firmware also contained the change-sensitive
+LVGL labels, but this run does not isolate them as causal.
+
+Twenty-two device-serial
+`HTTP_HEADER: Buffer length is small to fit all the headers` error-severity
+messages occurred, one per successful POST. They were device/ESP-IDF
+header-generation log noise, not receiver parsing, and no delivery impact was
+observed; broader significance is not established. The evidence monitor's
+`SAFETY_STOP` classification was a tooling false positive caused by matching
+`storage_overflow_count=0` after Stop. It was not a device Stop or recording
+interruption. Both artifacts remain in the sealed evidence.
+
+#### Prior exact-`466c826` secondary session and remaining gate boundaries
+
+The prior exact-`466c826` secondary run `esp32s3-dev-520476772` began only
+after the primary reached Complete. It used a distinct run ID, reset the
+current-session counts, and
+produced exact indexes `1..7` without collision, corruption, loss, or
+reordering. Its six full segments passed E8 at `3.212-3.590 s`, with a
+`3.450 s` mean. It drained and reached Complete `7/0`.
+
+G9 passes run-scoped through the observed second Start after Complete plus the
+existing static Start gate. No operator attempt to Start before Complete was
+made. The requested few-second/index-1-only procedure failed because
+interaction latency allowed indexes `1..7`; index-1-only is neither a G9 nor a
+spec requirement and does not require a rerun. Sealed `gate-results.json`
+omits G9 while `final-report.sanitized.md` and
+`second-session-results.sanitized.json` record it. This is a sealed-package
+reporting inconsistency; evidence was not edited. The stronger pre-Complete
+rejection and Wi-Fi-lost-after-Complete procedures were not physically
+exercised.
+
+For the prior exact-`466c826` physical checkpoint, E3, E5, E7, and E8 pass;
+J5 passes for this bounded, measurement-authorized correction; J4 passes with
+qualification; G4 passes;
+G7 passes run-scoped; G8/K9 pass; G9 passes run-scoped; and K1-K7 plus K9 pass.
+At that checkpoint B5 was Not Established because the physical run lacked
+complete live-task topology, including live `swdraw` evidence. K8 remains Not
+Established and explicitly deferred.
+E9 and the G5 retry/error path remain Not Established;
+the G5 count presentation has support, but the complete requirement does not.
+G6 remains Not Established, and G3 remains incomplete because controlled
+Offline presentation was not exercised.
+
+F1 and F5 remain globally **Partial / Unverified**, with stronger qualified
+run-scoped retention/no-loss support. F2 is implemented and physically passed
+through exact ACK-driven cleanup. F3 remains **Partial / Unverified**; F4 is an
+intentional contract limitation. F6 remains **Implemented / Unverified** with
+historical qualified storage-exhaustion support and was not exercised here.
+F7 remains **Partial / Unverified**: its capacity precondition passed, but K8
+is unrun. F8 remains **Implemented / Unverified**: prior exact-`466c826`
+Stop/final-partial evidence exists, while exact sample-level admission-boundary proof is
+incomplete. H2 remains Partial because distinct same-boot run IDs do not prove
+uniqueness across reboot. These bounded results do not establish power-loss
+durability, every A1-J5 requirement, K8, or overall demo completion; the overall
+status remains **Partial / Unverified**. They are not physical evidence exact
+to the census-enabled firmware content at `039d42e`, which adds the
+B5 census and changes FreeRTOS trace/timer configuration. The later
+exact-`0b080e55` checkpoint recorded in Section 9 supplies that loaded
+B5/E8/J5/K4/K5/K9 regression while preserving the prior checkpoint as the
+recorded K1-K7/K9 pass.
+
+## 6. HTTP request and acknowledgment contract
+
+The device sends one request for each fully closed segment:
+
+```http
+POST /v1/device/audio-segments HTTP/1.1
+Content-Type: audio/wav
+X-Device-Id: <configured device id>
+X-Run-Id: <run id>
+X-Segment-Index: <positive decimal index>
+X-Segment-Start-Ms: <device uint64 start offset in decimal milliseconds>
+X-Sample-Rate: 16000
+X-Channels: 2
+X-Bits-Per-Sample: 16
+X-Content-Sha256: <lowercase SHA-256 of complete WAV body>
+X-Device-Local-Gap-Count: <non-negative decimal count>
+X-Device-Storage-Overflow-Count: <non-negative decimal count>
+X-Upload-Retry-Count: <non-negative decimal count>
+X-Collection-Token: <locally configured demo token>
+
+<complete WAV bytes>
 ```
 
-**为什么 append-only 版本化**：校准是科学实验。每个 metric 数据点钉住 `param_version`，否则「AC-2 这个 51% 在哪组参数下测出」不可复现。
+All listed headers are part of the device demo contract. The receiver parser
+allows the three device counters to be absent for diagnostic compatibility,
+but a run with missing proof counters does not pass its summary. The collection
+token is operationally required.
 
-### 10.2 PARAM 枚举、默认值（spec §11.2）、合法区间（审计修正）
+The receiver accepts the request only after it verifies:
 
-| PARAM | 默认 | 角色 | 消费方 | **合法区间（对齐契约方向）** |
-|---|---|---|---|---|
-| RESP_TIMEOUT | 20s | 行为阈值 | 设备 + 云镜像 | [5, 120] |
-| COOLDOWN | 60min | 行为阈值 | 推送编排器 | **[60, 1440]**（≥60，不可低于） |
-| DAILY_CAP | 6 | 行为阈值 | 推送编排器 | **[1, 6]**（≤6，不可高于） |
-| IDLE_HOLD | 60s | 行为阈值 | 空闲判定器 | **[60, 600]**（≥60） |
-| TTD | 10s | 行为+验收阈值 | 设备自灭 + MetricsEngine | **[3, 10]**（≤10） |
-| AUDIO_LEN | 12min | 行为阈值 | Track-A 音频生成 | **[5, 20]**（demo 目标 10–15min） |
-| LINK_THROUGH | 0.95 | 纯验收阈值 | MetricsEngine only | [0, 1] |
-| ACCEPT_TARGET | 0.50 | 纯验收阈值 | MetricsEngine only | [0, 1] |
+- the collection token;
+- a nonempty run ID whose UTF-8 encoding is at most 95 bytes;
+- a positive segment index and non-negative supplied counters;
+- SHA-256 equality;
+- the current device's canonical 44-byte PCM WAV header, with exact
+  RIFF/data/request-body length agreement and internally consistent PCM byte
+  rate, block alignment, and frame alignment;
+- a complete, readable, non-empty frame payload whose byte count equals both
+  the data declaration and `frame_count * channels * sample_width`; and
+- equality between WAV and header sample rate, channel count, and bit depth.
 
-新增内部参数（同样可调，遵循「调数值不算改契约」）：`VP_TAU_SELF`（默认 0.70，self 偏高保守）、`VP_TAU_FOREIGN`（默认 0.45）、`DEDUP_SIM`（0.86）、`DECAY_HALFLIFE`（6h）、`WEIGHT_FLOOR`（0.15）、`CAND_TTL`（18h）、`RAW_TTL`（self 短/foreign 分钟级）、`REAPER_INTERVAL`（10min）。
+Checksum equality covers only the bytes that arrived; it cannot establish that
+the request contains every byte declared by its WAV header. The H4 correction
+therefore validates the canonical header before artifact creation, reads the
+declared frames to detect an unexpected end of file, and rejects trailing or
+inconsistently declared data. The prior getter-only `wave` validation trusted
+the declared frame count and could acknowledge a checksum-matching truncated
+request. This correction is approved in `idea.md` and `spec.md`; implementation
+is complete on the isolated receiver-fix branch, and the full receiver gate
+passes 39 tests. This is receiver software evidence only; it does not change
+the frozen physical-demo build or establish any board/Wi-Fi acceptance gate.
 
-> **审计修正 M10（FR-G2 参数 bound 越契约）**：`PUT /admin/params` 把「越过契约上/下限」（如 COOLDOWN<60、DAILY_CAP>6）判为 **contract-affecting 改动并拒绝**，纳入 ContractGuard。前 6 个参数驱动行为；LINK_THROUGH/ACCEPT_TARGET 只是验收标尺，**运行链路代码无权读取**（否则=对着考试答案调系统）。
+Device requests always send a non-negative start offset because the firmware
+stores it as `uint64_t`. The receiver currently parses that header as a Python
+integer but does not separately reject a negative value from another client;
+that validation edge remains a small receiver gap.
 
-### 10.3 热生效
+A successful or same-checksum duplicate request returns HTTP 2xx with a JSON
+object containing at least:
 
-`PUT /admin/params/{key}`（admin token + 区间校验 + 审计 `changed_by/reason`）→ INSERT 新版本 → 重算 Redis → PUBLISH 失效 → 云端 5s 内重读；若 key∈{RESP_TIMEOUT,TTD} → 下发 `device-config` 给设备（模拟器同协议同步热生效）。设备上报反馈时带 `param_version`，云端检测滞后补发。
-
----
-
-## §11 可观测性 + 契约破例监测
-
-> 回答 spec §13 #11。横切层：统一参数源（§10）+ 统一事件总线 + 验收指标 + 契约红线断言 + 技债记账。**不拥有业务链路，但唯一出境点 `egress_to_external()` 在此。**
-
-### 11.1 事件溯源（emit → event_log → 纯函数算指标）
-
-业务模块只发原始事件（`await bus.emit(evt)` 写 Redis Stream，fire-and-forget，不阻塞主链路），后台 arq 落 Postgres `event_log`（append-only）。**为什么事件溯源**：AC-1..5 口径在校准期会变（「不反感」怎么定义、「贯通」算到哪一步、TTD 用 p90 还是均值），事件是原始事实、指标是其纯函数，口径变了重算历史即可。
-
-统一 `Event`：`{event_id(幂等键), ts, type, track, intent_id(漏斗脊柱), user_id, param_version, source, payload}`。EventType 覆盖每一跳：`INTENT_CREATED / CONTENT_READY / CONTENT_FAILED / TOPIC_READY / AUDIO_REQUESTED / AUDIO_READY / IDLE_ENTERED / PUSH_THROTTLED / PUSH_SUPPRESSED / PUSH_SHOWN / FEEDBACK_{YES,NO,ABORT} / SCREEN_DARK / FULFILL_{STARTED,DONE,FAILED,RESUMED} / ANNOY_SIGNAL / MCP_TOPIC_SERVED / CONSENT_CHANGED / DATA_DELETED / CONTRACT_VIOLATION / DEBT_EXERCISED`。Track-A 不再用单一 `CONTENT_READY` 同时代表看板和音频；`PUSH_SHOWN.payload.push_kind ∈ {topic_offer,audio_play,track_b_seal}`，并由事件 seam 校验 `track/push_kind` 配对。新增事件 payload 只含结构化 ID、状态、provider/error code 与参数版本，不含原文、清洗正文、逐字稿、音频内容或近逐字片段；M0 递归拒绝敏感 key，近逐字片段语义检测随 ContractGuard/日志脱敏红队补齐。
-
-### 11.2 AC 指标（唯一计算源 = MetricsEngine）
-
-| AC | 度量 | 口径 |
-|---|---|---|
-| **AC-1** | Track-B 贯通率 = `reach(FULFILL_DONE)/reach(FEEDBACK_YES)` ≥ PARAM-LINK_THROUGH；Track-A e2e ≥1 | 分母从 FEEDBACK_YES 起算（No/ABORT 是用户选择，不算链路故障）；含 EDGE-6 迟到补完；旁路 `recovery_rate`。Track-A e2e 判定为 `TOPIC_READY → topic_offer PUSH_SHOWN → FEEDBACK_YES → AUDIO_REQUESTED → AUDIO_READY/明确终态 → audio_play PUSH_SHOWN → FEEDBACK_YES → FULFILL_DONE`；Track-A `AUDIO_REQUESTED` 崩溃恢复补完同样进入 `recovery_rate` |
-| **AC-2** | 主动递接受度面板同时展示整体与按 `track`、`push_kind` 分层的 `yes_rate`、`non_annoyed_rate`、`composite_acceptance`；验收阈值默认看整体 `composite_acceptance ≥ PARAM-ACCEPT_TARGET` | **唯一计算源（修审计 M11）**：所有主动推送（`topic_offer`、`audio_play`、`track_b_seal`）均进入 `PUSH_SHOWN − ABORT` 主分母；`yes_rate = YES/(PUSH_SHOWN − ABORT)`；`non_annoyed_rate = (PUSH_SHOWN − ABORT − ANNOY_SIGNAL)/(PUSH_SHOWN − ABORT)`；`composite_acceptance = (YES ∪ (No 且无 ANNOY_SIGNAL))/(PUSH_SHOWN − ABORT)`；ABORT 剔除分母；§6 只发原始 feedback 事件；ANNOY_SIGNAL 仅择时信号、`method∈{explicit,heuristic,interview}` 分层 |
-| **AC-3** | `violations==0` 按 RULE 维度展开 | ContractGuard（含 MCP 面）+ CI 静态断言；block 级自动止损；`evidence` 不含原文 |
-| **AC-4** | `p90(TTD) ≤ PARAM-TTD` + `over_ttd_ratio` + max | 设备 `PUSH_SHOWN→SCREEN_DARK` 时间戳唯一源；「典型」取 p90 |
-| **AC-5** | 6 DEBT 各有在线 `surfaced_by` + `exercised` 计数 | DebtRegistry + DEBT_EXERCISED + CI 对账 spec §12 |
-
-### 11.3 ContractGuard（AC-3 守 12 RULE）
-
-每条 RULE 归类 **PREVENT（执行前同步拦截、违则阻断）** 或 **DETECT（事后/CI 静态扫描）**：
-
-| RULE | 断言 | 模式 |
-|---|---|---|
-| RULE-1 | API 路由 + **MCP tool 清单无枚举/检索类**；`ask_about_topic` topic_id 源自下发句柄（运行期校验，修审计 M12） | DETECT+PREVENT |
-| RULE-2 | 每 intent 反馈 ∈ {YES,NO,ABORT} 至多一条；无多轮文本；无 ANNOY 内容维度 | PREVENT |
-| RULE-3/4/8 | 协议消息类型 ⊆ 白名单（无 feed/红点/历史/launcher/连播/第四态）；并发 PUSH_SHOWN=1 | PREVENT+CI |
-| RULE-5 | 任何 `FULFILL_STARTED` 必有同 intent `FEEDBACK_YES` + 动作 ∈ `{notion.write}`，否则**拒绝执行** | PREVENT |
-| RULE-6 | `egress_to_external()` 唯一点：非 Track-A→NotebookLM DENY、raw 音频/逐字→DENY、缺字段→DENY | PREVENT |
-| RULE-7 | 录音处理前有 ACTIVE collection_token；删除后有 DATA_DELETED | PREVENT |
-| RULE-9 | 卡文案过 §11 话术库/禁词词典，DENY→中性模板回退（修审计 M8） | PREVENT |
-| RULE-10/11/12 | RULE-11 已由静态扫描守质量字段；RULE-10/12 由 T0.13 补具名 contract/static tests 后进入 CI | DETECT/CI |
-| 参数越界 | 越契约上/下限的改值请求拒绝 | PREVENT |
-| 哨兵 | 任何 foreign-labeled 内容触达出境路径 → 即时告警 | PREVENT |
-
-**唯一出境点**（RULE-5/6 两条最硬红线的集中执行）：
-
-```python
-async def egress_to_external(payload: ExternalPayload):   # 唯一允许向第三方发数据的函数
-    if payload.dest == "notebooklm" and payload.track != "A":
-        raise ContractViolation("RULE-6: only Track-A forwarded docs may reach NotebookLM")
-    if payload.contains_raw_audio or payload.contains_verbatim_transcript:
-        raise ContractViolation("RULE-6: raw recording/transcript must never leave")
-    if payload.speaker_label in ("foreign", "uncertain"):
-        raise ContractViolation("EDGE-4: non-self speech blocked")
-    if payload.content_kind not in {"topic","summary","board","article_userfwd"}:
-        raise ContractViolation("RULE-6: fail-closed on unknown content kind")   # P3 fail-closed
-    ...  # 通过后才出站; NotebookLM 藏在 provider 抽象后 (CON-3/DEBT-2)
+```json
+{
+  "type": "SEGMENT_ACK",
+  "run_id": "<same run id>",
+  "segment_index": 1,
+  "sha256": "<same WAV SHA-256>"
+}
 ```
 
-破例处置：block 级动作已被拒绝执行（自动止损）+ 实时告警；flag 级写库 + dashboard 计数。`evidence` 只存类型/指纹/长度（自身遵守 RULE-6）。
+The device treats the response as an acknowledgment only when all four fields
+match the upload. It deletes the WAV first and then its sidecars. If local
+cleanup fails, the upload reservation remains and cleanup retries without
+another POST; another Start stays blocked until cleanup finishes. A non-2xx
+response, missing body, malformed JSON, or mismatch is a retryable failure and
+leaves the original WAV and canonical metadata intact.
 
-### 11.4 话术库（RULE-9 owner，修审计 M8）
+The receiver returns 401 for a missing request token, 503 when its own
+`CLOUD_COLLECTION_TOKEN` is absent or blank, 403 for a configured-token
+mismatch, 400 for invalid checksum/WAV/metadata consistency, 409 when the same
+run/index already exists with different audio, and validation errors for
+invalid headers. Empty or overlength run IDs also return 400. Token and
+request-validation failures create no receiver artifacts. A
+different-checksum conflict does update `.summary_state.json` and `summary.json`
+diagnostics before returning 409, but it neither replaces the accepted WAV nor
+creates a duplicate WAV or per-segment summary. A retry with the same run,
+index, and checksum is idempotent.
 
-§11 owns 一份**审定话术库**：有限 slot-filled 模板 + **完整禁词词典**（枚举而非示例：`又/该/别再/拖延/应该/居然`…等管教/评判模式）。§3 钩子、§5/§6 卡文案**必须取用**模板（RULE-9-clean by construction）；禁词分类器降为**回归护栏**。DENY 行为明确：**回退到中性模板**，绝不推被标文本、绝不静默丢弃，每次 DENY 进 AC-3 面板。
+## 7. Minimal FastAPI receiver
 
-### 11.5 技术债记账（AC-5）
+The FastAPI application contains one relevant route and writes ordinary files.
+With the default output directory, a run is laid out as:
 
-`DebtRegistry` 把 DEBT-1..6 物化为代码常量，启动时注册 + 校验「每条至少一个 `surfaced_by` 机制在线」。三种显式标注：①运行期事件（每走到妥协路径 emit `DEBT_EXERCISED{debt_id}`）；②数据/对象标记（上云对象带 `{debt, retention:demo, purge_after}`，MCP 出站带 `debt:DEBT-6`）；③启动自检 + CI 对账（spec §12 的 DEBT id 集合 == DebtRegistry，spec 加债则 CI 红，强制登记）。`GET /metrics/dashboard.ac5_debt.all_tagged` 为 true 当且仅当 6 条全部注册且机制存活。
+```text
+device-audio-segments/
+└── <run-directory>/
+    ├── segment_000001.wav
+    ├── segment_000001.summary.json
+    ├── segment_000002.wav
+    ├── segment_000002.summary.json
+    ├── summary.json
+    └── .summary_state.json  (created only after a checksum conflict)
+```
 
-| DEBT | 妥协 | 在本设计的 `surfaced_by`（运行期可见机制） |
-|---|---|---|
-| **DEBT-1** | 原文/音频（含旁人语音）上云明文处理 | 全链 `phase=demo` 标注；每条 IN-1/IN-2 入云 emit `DEBT_EXERCISED`；foreign 段 raw TTL 分钟级即判即弃（§9.3） |
-| **DEBT-2** | 依赖第三方加工（NotebookLM 非官方/易 break；demo 主路径承担主题提取与音频生成） | Provider 抽象 + topic degraded fallback + 音频降级阶梯（§3.3/§3.5）；每次调用 emit `DEBT_EXERCISED`；失败计 EDGE-5 不报错；按需音频仅对已接受主题调用；`AUDIO_REQUESTED` 满足 EDGE-6 重驱 |
-| **DEBT-3** | 空闲识别为启发式近似 | `IDLE_ENTERED.method='heuristic'` 标注；可降级固定时段表（§5.2/§6.2） |
-| **DEBT-4** | 偏好/个性化只到「择时变准」 | context-bucket 物理无内容维度；bandit 只动 α/β；`LEARNING_ENABLED=false` 一键降级（§6.2） |
-| **DEBT-5** | 护城河 / take-rate 整轮不做 | 对外动作白名单仅 `{notion.write}`（与 RULE-5 闸同锁），代码中**无任何交易/下单/转账路径**；ContractGuard 断言动作集 ⊆ 白名单（§7.1/§11.3） |
-| **DEBT-6** | MCP 暴露内容层（CLASS-2），非「只吐偏好裁决」终态 | MCP 出站标 `debt:DEBT-6`；CLASS-3 偏好裁决留空显式记账（§8.1） |
+`CLOUD_AUDIO_SEGMENT_DIR` changes the root. Directory mapping is injective and
+safe for traversal and case-insensitive filesystems:
 
-新增 demo 期债 **DEBT-OBS-1**（建议登记）：admin 面单一静态 bearer token、无 RBAC、改值无双人复核——仅限 demo 可信操作者，进真实产品须偿还，已纳入 DebtRegistry 同款标注。
+- a lowercase canonical ID matching `[a-z0-9][a-z0-9_.-]{0,94}` is preserved
+  verbatim;
+- every other accepted ID maps to `~` followed by the lowercase hexadecimal
+  form of its exact UTF-8 bytes, so `a/b` becomes `~612f62`, `a?b` becomes
+  `~613f62`, and `..` becomes `~2e2e`.
 
----
+The canonical and encoded namespaces are disjoint because `~` is not a
+canonical first character. The exact original run ID remains in ACKs and JSON
+metadata. Per-segment summaries preserve identity, format, index, nominal
+start, duration, checksum, sizes, and device counters. `summary.json` derives
+received indexes, missing/duplicate/checksum counts, total received duration,
+counter maxima, and proof-failure reasons. When a conflicting duplicate is
+seen, `.summary_state.json` is created as the small internal checksum-conflict
+counter; it is absent from an ordinary successful run.
 
-## §A 附录 · 契约合规裁决（18 项 blocker/major 收敛立场）
+Legacy directories created by the earlier lossy mapping are left untouched;
+new acceptance runs use a clean receiver root. No migration layer is added
+within the I8 manual-retention scope. Receiver tests cover canonical
+compatibility, alias separation, `.`/`..` containment, case-distinct IDs,
+exact metadata identity, and empty/overlength rejection. The H4 correction
+additionally covers checksum-matching truncated payloads, including the exact
+half-body reproducer, contradictory RIFF/data/body lengths, inconsistent PCM
+layout fields, and valid-upload regression. Every tested rejected request
+leaves the receiver root empty. This receiver-side validation does not resolve
+the firmware's reboot-unsafe H2 run identity.
 
-> 对抗式审计发现 45 findings / 18 blocker-major。下表为收敛后的单一设计立场（已落入上文各节）。核心：把分散的概率性守卫，收敛为「单一权威点 + 结构性强制 + 失败关闭」。
+The receiver does not concatenate, play, transcribe, analyze, retain by policy,
+or expose a dashboard. Manual inspection and deletion are sufficient for this
+demo.
 
-| # | 条款 | 问题 | 裁决（落位） |
-|---|---|---|---|
-| B1 | RULE-6 | S3/S7/S8 三套不一致出境守卫（字段名 origin/kind/track 各异） | 唯一物理出境点 `egress_to_external()` + 统一字段契约 + DB CHECK + MCP 只读角色底座（§1.6/§11.3） |
-| B2 | CON-5③ | NotebookLM 共享 Google 账号跨用户混存 | SessionPool 以 user_id 为 key，即用即删 notebook（§3.3） |
-| B3 | EDGE-4 | 声纹门控在 STT 之后（「不分析」时序破坏） | VP 前移到 STT 之前，foreign 不转写（§4.1） |
-| B4 | CON-5② | always-on 上云旁人语音 | foreign raw TTL 分钟级、即判即弃、显式记残留暴露面（§9.3） |
-| M1 | RULE-1 | MCP `list_topics` 枚举全部主题=记忆检索 | 删枚举，改系统下发一次性续聊句柄（§8.2） |
-| M2 | RULE-6 | `ask_about_topic` RAG 可能合成近逐字 | 优先非生成式 discussion_seeds；生成式则约束 summary-level + 输出过 verbatim 启发式（§8.2） |
-| M3 | AC-2 | 设备超时 NO 与云端合成 NO 双写污染分母 | 单一权威=设备上报，云端仅在无反馈时合成（§6.1） |
-| M4 | EDGE-8/RULE-5 | ABORT→重弹→Yes 跨 batch 重写 Notion | item 幂等键独立于 batch（user+action_item_id+business_day）+ boarded 排除（§7.2） |
-| M5 | RULE-7 | S4(0.75/0.45) 与 S9(0.55/0.35) 两套 VP 阈值 | 收敛为 ParamStore 单源一对，self 偏高（§4.3/§10.2） |
-| M6 | EDGE-9 | 删除回执假确认（只重 count 本地） | CONFIRMED 含第三方副本删除状态，不可确认则如实标注（§9.4） |
-| M7 | RULE-7 | 设备自报 consent 与 collection_token 双令牌 | collection_token 唯一凭证，自报 consent 降遥测（§2.3/§9.2） |
-| M8 | RULE-9 | 无话术库 owner + 概率禁词守绝对红线 | §11 owns 审定话术库 + 完整禁词词典，分类器仅护栏，DENY→中性模板（§11.4） |
-| M9 | FR-G1 | END_OF_DAY 绕过 idle 硬否决 | on_window_open 对所有触发统一 DND/通话/驾驶硬否决，EOD 仅放宽 timing_fit（§5.3/§5.4） |
-| M10 | FR-G2 | 参数 bound 越契约（COOLDOWN下限1/DAILY_CAP上限50） | bound 对齐契约方向，越界改值判 contract-affecting 拒绝（§10.2） |
-| M11 | AC-2 | S5 与 S8 两套接受率公式 | S8 MetricsEngine 唯一口径，删 S5 公式（§11.2） |
-| M12 | RULE-1 | ContractGuard 断言不覆盖 MCP | 扩展到 MCP tool 清单 + 句柄来源运行期校验（§11.3） |
-| 次1 | EDGE-1 | No 的 suppress 永久化 | 改短期 TTL 退避，可显著更优时机重议（§6.1） |
-| 次2 | RULE-7/CON-5① | location/calendar 未在 consent scope | consent scopes 增 location/calendar（默认关，绝不出境）（§9.2） |
+## 8. Failure, retry, reboot, and storage behavior
 
----
+| Event | Required behavior | Current status |
+| --- | --- | --- |
+| Brief Wi-Fi loss | Keep recording; retain and later drain closed segments. | Retry and Offline/local-recording presentation implemented; physical E4/K8 behavior remains unverified and K8 is deferred. |
+| Connected upload-work or ACK failure | Preserve WAV/metadata and retry sequentially; latch the identity-bound nonterminal UI error until its matching ACK. | Implemented from SHA/file/client/HTTP/ACK work after the Wi-Fi gate. One first connected no-progress timeout uses a 1-second delay; repeated timeouts, other failures, and offline states use 5 seconds. Canonical metadata is not rewritten, pure offline waits do not latch the UI error, and physical G5/E9 failure testing is unverified. |
+| Upload queue full | Preserve closed data for the authoritative lowest-index filesystem scan. | Implemented; the queue is only a wake hint, the overflow counter is incremented, and the overflow event is logged. Run `esp32s3-dev-430086770` emitted three queue-full warnings; the value 2 was an intermediate recorder-error snapshot, not the terminal count. |
+| Finalized segment awaiting ACK/cleanup | Retain its WAV and complete metadata until a matching ACK; then retry acknowledgment-driven cleanup until every artifact and reservation is gone. | **Partial / Unverified (F1).** Source retention and cleanup gating exist. The prior exact-`466c826` primary `esp32s3-dev-273453801` retained, ACKed, and cleaned exact indexes `1..15`, and its secondary did the same for `1..7`, strengthening qualified run-scoped support. Historical failed-run retention remains recorded. Wider reboot, power-loss, and filesystem durability remain unresolved. |
+| Matching ACK | Delete the acknowledged WAV and sidecars to release storage, then release the reservation. | **Implemented (F2).** WAV-first cleanup retries without another POST if any deletion fails; F2 physically passed through prior exact-`466c826` primary cleanup indexes `1..15` and secondary indexes `1..7`. Cleanup-failure retry without reposting remains unexercised. |
+| Reboot with closed segments | Resume from persisted metadata after Wi-Fi returns. | **Partial / Unverified.** Canonical recovery and valid temporary-sidecar promotion exist, but the panic reboot in `esp32s3-dev-225302680` left FATFS reporting zero free space and segment 1 failing full-file SHA. Filesystem-wide power-loss corruption recovery is unresolved. |
+| Power loss with active segment | Recovery is not required for this demo. | The active WAV is outside closed-segment durability and is never uploaded as-is. Recovery removes only a proven zero-byte exact-name placeholder with neither sidecar; every nonzero or ambiguous active artifact remains preserved for explicit local recovery. The exact August 10 zero-byte case passed an app-only-flash boot and before/after partition parse. |
+| Storage reserve or PSRAM ring exhausted | Stop capture and show a visible error; never reduce quality, overwrite buffered PCM, or delete older audio. | **Implemented / Unverified (F6).** Run `esp32s3-dev-430086770` gives run-scoped physical support: FATFS reserve exhaustion halted capture visibly and all finalized audio survived through ACK cleanup. It was not clean or gap-free because B5 failed, and broader fault coverage remains unverified. |
+| Stop with pending files | End session recording at the F8 lock boundary; continue discard-only I2S draining and pending uploads; show stopped until the G7 cleanup gate passes. | Recorder boundary/upload continuation and uploading/finalizing/Complete UI progression are implemented. Prior exact-`466c826` primary ACK/cleanup indexes `1..15`, pending zero, final cleanup, and observed Complete `15/0` pass G7 run-scoped. G6 remains Not Established because `Stopped · finalizing` was not visually observed. Exact sample-level F8 admission-boundary proof remains incomplete. |
 
-## §B 附录 · 可追溯性矩阵（spec → design.md 章节，零孤儿）
+Ring-full and asynchronous writer failures use the same coordinated terminal
+path as Stop rather than the old destructive abort. Ring full never overwrites
+the tail: it closes admission, increments `local_gap_count` and
+`storage_overflow_count`, drains all already-published blocks, finalizes valid
+PCM, and returns the latched failure. A writer I/O failure closes admission at
+the first error. If the active prefix is still valid, the writer attempts to
+finalize that prefix; if a write or finalization made the active WAV
+untrustworthy, it closes the file without metadata or enqueue. The failed tail
+and later published slots remain counted and are not reused during that boot.
+Earlier finalized segments remain under the existing acknowledgment-driven
+durability rules. The capture loop observes the latched result on its next
+Recording iteration and enters the visible error path even though admission is
+already closed.
 
-> **非权威人读视图**：本表供人理解"每条 spec 条款落在 design 哪一节"。机器可读的 spec-ID → owner/module/tests 唯一源是 `docs/traceability.yaml`（由 `check_traceability.py` 校验）；二者冲突以 traceability.yaml 为准。
+### F7 outage storage budget
 
-| spec 条款 | design.md 归宿 |
-|---|---|
-| IN-1 / FR-A1 / CON-2 | §1.4, §3（WeChat Adapter / ingress） |
-| IN-2 / FR-B1 | §2.3（AUDIO_CHUNK）, §4.1 |
-| IN-3 / FR-D1 | §2.2/§2.3（CARD_RESULT 三态）, §6 |
-| IN-4 | §2.3（CTX_SIGNAL）, §5.2 |
-| OUT-1 / FR-A4 / FR-A7 / FR-B3 | §2.3（CARD_PUSH 单卡 + push_kind）, §5.3/§5.4 |
-| OUT-2 / OUT-3 / FR-A5 | §1.4, §2.3（A2DP）, §3.4（topic-scoped board/audio/annotations） |
-| OUT-4 / FR-B4 / FR-B5 | §7（Notion outbox 全自动幂等） |
-| OUT-5 / FR-A6 | §8（MCP 续聊句柄） |
-| FR-A2 / FR-A3 / FR-B2 | §3.2/§3.4（主题提取/topic-scoped 看板/按需音频）, §4.4（抽取） |
-| FR-D2 / FR-D3 | §2.2（熄屏先于 ACK）, §2.3（协议无 feed 字段） |
-| FR-G1 / FR-G2 / FR-G3 | §5.2/§5.3/§5.4（idle+硬否决+节流）, §6（反馈+择时） |
-| FR-G4 | §2.5, §9.2/§9.4（停止/删除） |
-| RULE-1 | §0.1, §5（无查询入口）, §8.2（去检索化）, §11.3 |
-| RULE-2 | §2.2/§2.3（协议三态无多轮、Track-A 双卡独立 1-bit）, §8（多轮仅外部 Agent） |
-| RULE-3 / RULE-8 | §2.1/§2.2/§2.3（协议白名单、无 launcher） |
-| RULE-4 | §2.2（无连播、熄屏先行）, §11.2（TTD） |
-| RULE-5 | §2.2（设备无对外动作）, §7（仅 Yes 后写 Notion）, §11.3（PREVENT guard） |
-| RULE-6 | §1.6（信任边界）, §3.3, §8.1, §9.3, §11.3（唯一出境点） |
-| RULE-7 / CON-5 / EDGE-9 | §2.5, §9（同意/声纹/隔离/删除回执） |
-| RULE-9 | §3.4（钩子）, §4.4（抽取 prompt）, §11.4（话术库） |
-| RULE-10 | §3.4（annotations 归用户）, §8.2（不暴露高亮） |
-| RULE-11 | §3.1（音频可降级）, §11.2（无 quality 验收字段） |
-| RULE-12 | §5（两轨同中枢同模型）, §8.1（B 不进 MCP）, §11.3（T0.13 具名测试） |
-| EDGE-1 | §1.3, §6.1（topic No→DECLINED；audio No→READY 有限重议） |
-| EDGE-2 | §1.3, §6.1/§6.3（ABORT 只调择时） |
-| EDGE-3 | §1.3, §4.5（衰减/Track-A audio_play TTL 调和）, §5.4（无窗口宁可不推） |
-| EDGE-4 | §4.1/§4.3（VP 前移 + 隔离）, §9.3, §11.3（哨兵） |
-| EDGE-5 | §3.1/§3.5（topic fallback + audio 降级/明确终态）, §7.1（Notion 失败不报错） |
-| EDGE-6 | §2.4（设备双 WAL）, §3.2/§3.4（AUDIO_REQUESTED 可恢复）, §7.1（outbox+sweeper） |
-| EDGE-7 | §4.6, §5.4（空候选不推） |
-| EDGE-8 | §3.4（Track-A topic 去重/N:M 映射）, §4.4（两级去重）, §7.2（item 幂等） |
-| EDGE-10 | §3.2（DISCARDED + 非打扰式告知） |
-| EDGE-11 | §2.2（看门狗强制熄屏）, §11.2（TTD max） |
-| CON-1 | §1.2/§2.1（ESP32-S3 + 模拟器双形态） |
-| CON-2 | §3.4（微信服务号入口） |
-| CON-3 / DEBT-2 | §3.3, §9.1, §11.3（Provider 抽象热插拔） |
-| CON-4 | §8（MCP 形态对外） |
-| CON-5 | §9（隐私笼子五项） |
-| PARAM-* / PARAM-AUDIO_LEN | §10（ParamStore 单源 + 区间） |
-| DEBT-1..6 | §11.5（DebtRegistry 运行期可见） |
-| AC-1..5 | §11.2（MetricsEngine 唯一计算源） |
+F7 requires capacity for at least 60 seconds of new audio while upload is
+unavailable, without treating the raw partition label as proof of usable
+space. The conservative budget is:
 
----
+| Component | Bytes | Basis |
+| --- | ---: | --- |
+| Buffer-rounded 60-second outage | 3,842,048 | 938 capture buffers × 4,096 bytes; `ceil(60 / 0.064)` |
+| One active full segment | 643,072 | 157 capture buffers |
+| One conservative catch-up window | 643,072 | One additional full segment while backlog drains |
+| Eight WAV headers | 352 | 8 × 44 bytes |
+| Eight bounded metadata sidecars | 16,384 | 8 × the 2,048-byte validation bound |
+| Free-space reserve | 65,536 | Existing 64 KiB capture reserve |
+| **Required usable free space** | **5,210,464** | Approximately 5.21 MB |
 
-> **实现边界说明**：本文是设计文档，给出后续实现的接口/数据模型/状态机契约骨架，**本轮不含实现代码**。代码落位建议：`cloud/api`（FastAPI 入口）、`cloud/pipeline`（arq workers）、`cloud/providers`（NotebookLM/STT/LLM/Notion/Voiceprint 抽象）、`cloud/orchestrator`、`cloud/privacy`、`cloud/telemetry`、`cloud/contract`（唯一出境点 + ContractGuard）、`config/params.py`、`debt/registry.py`、`firmware/`（ESP32-S3）、`simulator/`（协议兼容模拟器）。
+The configured raw storage partition is 7 MiB, or 7,340,032 bytes, leaving
+2,129,568 raw bytes above this estimate. FAT tables, wear-levelling metadata,
+allocation rounding, and prior artifacts mean that raw size alone is not
+proof. Before K8, the boot record must report `free >= 5,210,464` from
+`esp_vfs_fat_info()`, with zero pre-existing segment artifacts or reservations.
+The authoritative FATFS checkpoint reported `7,237,632` usable free bytes from
+an empty segment namespace, so that precondition passed. K8 remains the deciding
+live capacity/catch-up test, and F7 is therefore **Partial / Unverified** until
+the hardware outage run passes.
+
+### Session and storage safety
+
+Local filenames use only the segment index and reset to 1 for every run. The UI
+now keeps Start unavailable after Stop until the recorder snapshot reports the
+stopped session Complete, and the callback plus command task re-check that
+lifecycle, Wi-Fi, and cached namespace state. The recorder still performs its
+authoritative directory/reservation check and rejects Start while any
+recognized WAV, canonical or temporary metadata, or upload/cleanup reservation
+remains. Once matching-ACK cleanup has removed every artifact, a later Start
+may reuse index 1 and receives fresh current-session counters. This provides
+the required second-session namespace gate in source without another
+persistence service. The prior exact-`466c826` secondary run
+`esp32s3-dev-520476772` physically started
+after primary Complete with a distinct run ID and reset counts, then produced,
+ACKed, and cleaned exact indexes `1..7` before Complete `7/0`; G9 therefore
+passes run-scoped. The operator did not attempt Start before Complete, so the
+stronger pre-Complete rejection procedure remains unexercised. The requested
+index-1-only stop was missed because of interaction latency, but that is not a
+G9 or spec requirement. Wi-Fi-lost-after-Complete behavior also remains
+unexercised.
+
+The firmware run ID combines the configured device ID with boot-relative timer
+time. It distinguishes normal Starts within one boot, but it does not guarantee
+uniqueness across reboots. H2 therefore remains partial until the demo uses a
+reboot-safe unique value.
+
+An unfinished active WAV after sudden power loss is intentionally outside
+audio recovery scope. The sole automatic local cleanup is an exact-name bare
+WAV whose size is successfully proven to be zero; it contains no persisted PCM
+and is removed without upload. A canonical sidecar with no WAV, a nonzero or
+size-ambiguous WAV with no recoverable sidecar, canonical and temporary
+sidecars together, or malformed metadata is ambiguous. The worker preserves
+and reports such combinations rather than guessing, and Start remains blocked
+for manual recovery. Startup mounts wear-levelled FATFS with
+`format_if_mount_failed = false`; a mount failure preserves the partition,
+halts recording startup, and is surfaced as a visible startup error. The
+current implementation uses one read/write FATFS
+volume over ESP-IDF wear levelling, retains its wear-levelling handle for the
+mounted lifetime, disables automatic formatting, and uses two FAT copies.
+Filesystem-wide corruption after power loss is not otherwise recovered. These
+residual risks and missing physical recovery evidence keep F3 and F5 partial,
+and prevent a complete F1 durability claim until filesystem and board evidence
+proves pre-ACK retention and the required cleanup gate. F2's
+acknowledgment-driven deletion path is implemented independently of those
+remaining durability claims.
+
+The build defines an explicit `idf.py storage-flash` target that generates and
+writes an empty wear-levelled FATFS image with two FAT copies. It intentionally
+omits `FLASH_IN_PROJECT`, so ordinary `idf.py flash` does not touch the storage
+partition. `storage-flash` is a destructive, operator-only first-provision or
+deliberate-reset action and is permitted only when no pending audio must
+survive. Converting a board from the superseded SPIFFS format requires this
+separately authorized destructive action after review. Because it can destroy
+finalized audio, it is behavioral work traced to F1/F3/F5 and must be recorded
+in the verification evidence; it is not exempt as tooling-only work.
+
+## 9. Task priorities and concurrency
+
+| Work | Current task | Priority | Role |
+| --- | --- | ---: | --- |
+| I2S read and PSRAM publication | `audio_capture` | 7 | Highest application-controlled priority; drains I2S and publishes one complete block through the short admission boundary. |
+| LVGL timers, touch, and render dispatch | `lvgl` | 6 | ESP LVGL adapter worker. |
+| FATFS append, rotation, and in-session finalization | `audio_writer` | 5 | Sole PSRAM-ring consumer and active-WAV writer. |
+| Start/Stop commands and recorder initialization/finalization | `app_cmd` | 4 | Keeps namespace scans, storage setup, writer drain, and finalization out of LVGL callbacks. |
+| Software rasterization | `swdraw` (two configured workers) | 3/3 at exact `0b080e55` | The exact-`0b080e55` physical census established two live, identity-distinct LVGL software-draw workers at current/base priority 3/3. |
+| Sequential upload | `seg_upload` | 3 | Hashes and sends closed WAVs only. |
+| Application network orchestration | `defer_net`, `wifi_retry` | 3 | Starts Wi-Fi/recovery and schedules reconnect attempts. |
+
+These are application-created or application-configured tasks; the ordering
+does not describe or constrain ESP-IDF's internal Wi-Fi, TCP/IP, or system-task
+priorities. The tracked `CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=2` configures bundled
+LVGL's `lv_draw_sw_init()` to make exactly two calls that attempt to create
+workers named `swdraw`. `CONFIG_LV_DRAW_THREAD_PRIO=3` is passed through the
+FreeRTOS backend as `tskIDLE_PRIORITY + 3`, requesting priority 3. That backend
+uses `xTaskCreate`, rather than a pinned-task API, so the worker requests are
+unpinned. This static source establishes the configured topology and two
+creation attempts; static source alone cannot prove task-creation success or
+live-worker existence. The exact-`0b080e55` physical census established both
+live `swdraw` workers and the effective runtime topology for that checkpoint
+only. A recorder mutex protects
+the short admission state, ring indexes/count, latched writer result, and
+statistics. The writer uses that mutex only for short state/statistics work,
+including selecting or releasing a ring slot; the selected tail remains
+counted during its I/O. A storage mutex protects only namespace checks and
+active/upload path reservations. The uploader reserves and revalidates a
+candidate before it reads the WAV, so an active path cannot become
+upload-eligible during hashing or transport. Neither the recorder mutex nor
+storage mutex is held during PCM writes, filesystem syncing/validation,
+hashing, Wi-Fi waits, or HTTP.
+
+When namespace truth must be published, storage is the outer lock and the
+recorder mutex is acquired only after FATFS scanning or deletion finishes. The
+short cache update completes before releasing storage, then releases the
+recorder mutex first. No path acquires storage while already holding the
+recorder mutex. This serializes Stop, initialization, zero-data finalization,
+and matching-ACK cleanup cache publications without holding the recorder mutex
+during FATFS work or cleanup retry delay.
+
+The 200 ms LVGL refresh takes one internally consistent recorder snapshot under
+the recorder mutex after taking and releasing the independent app-state mutex;
+it never holds those locks together. Before the monotonic runtime-ready flag is
+observed under the initialization spinlock, that API returns a zeroed snapshot
+without reading, taking, or giving a recorder mutex that may still be under
+construction or failure cleanup. Wi-Fi status is a separate short critical
+snapshot whose connect/disconnect publication order is conservative for Start
+gating. Filesystem contexts cache namespace truth only after their authoritative
+artifact/reservation work, and LVGL consumes that cache without acquiring the
+storage mutex. Error clear and current-session ACK-count update occur in the
+same recorder critical section, so an unrelated ACK cannot clear the latched
+run/index. Button callbacks use only short snapshots plus a nonblocking queue
+send; `app_cmd` repeats eligibility checks before Start and the recorder repeats
+the authoritative namespace gate.
+
+Storage and the audio codec/I2S path initialize first. Firmware then allocates
+the exact 4 MiB ring from PSRAM and creates `audio_writer` before the Start
+button becomes available, before `audio_capture`, and before the deferred
+network task can start Wi-Fi or pending uploads. Allocation or writer-task
+failure produces a visible startup error and creates no internal-RAM fallback.
+Within the recorder, its mutexes, Stop semaphore, ring, writer notification,
+and unchanged upload wake queue exist before the uploader task. These startup
+dependencies and the task table make B5's application-controlled priority and
+resource order mechanically inspectable. The fixed allocation is the targeted
+J5 correction for the measured storage-stall defect, not a general memory or
+power optimization.
+
+When upload startup is requested after those recorder resources exist, firmware
+allocates exactly 16,384 bytes from 8-bit internal DRAM and the derived
+643,116-byte snapshot from 8-bit PSRAM before creating `seg_upload`. A small
+task-lifetime context provides both buffers to that single worker. Neither
+allocation requests DMA capability or permits fallback to default/internal
+memory. If either allocation or task creation fails, every allocation from that
+startup attempt is freed, the context and task handle remain clear, the task is
+not marked started, and `ESP_ERR_NO_MEM` is returned without touching a pending
+artifact. The eternal uploader reuses both buffers and retains its fixed
+8,192-byte stack; no shutdown/free-while-running path is added. This bounded
+E8/J5 change addresses the measured recording-correlated uploader filesystem
+cost and introduces no per-attempt allocation, fallback, or second worker.
+
+On the prior exact-`466c826` physical build, both allocations and the uploader
+task started successfully. After uploader startup, measured internal
+free/largest heap was
+`113,499 / 63,488` bytes and PSRAM free/largest was
+`2,070,544 / 2,064,384` bytes; that prior primary retained the PSRAM headroom
+after Recording began. All 22 primary/secondary POST attempts succeeded at
+retry zero, and no allocation or capture failure was observed. This passes J5
+for the bounded correction without creating a new heap threshold; it does not
+verify the unexercised allocation-failure path.
+
+### One-shot B5 firmware task census
+
+**Established / Pass for exact `0b080e55`.** Tracked defaults enable only
+`CONFIG_FREERTOS_USE_TRACE_FACILITY=y` for this measurement and explicitly
+disable FreeRTOS software timers. Runtime statistics and stats-formatting
+functions remain disabled; the firmware does not call `vTaskList()` or any
+formatted runtime-statistics API. The existing priority-3 `defer_net` task
+makes exactly one raw `uxTaskGetSystemState()` call after pending-uploader
+startup and before it deletes itself. No census work occurs in capture, UI,
+uploader, or a periodic path.
+
+This diagnostic is intentionally coupled to the private ESP-IDF 6.0.2 legacy
+non-SMP, two-core Xtensa implementation. Compile-time version, architecture,
+SMP, core-count, `TaskStatus_t`-buffer-size, expectation-table-size, and scalar
+record-size guards prevent silent reuse under a different implementation. The
+diagnostic reads its start timestamp, calls private `prvTakeKernelLock()`, and
+makes the single `uxTaskGetSystemState()` call. While the outer kernel lock is
+still held, it examines at most the fixed 24 returned entries, maps relevant
+TCB-backed names to stable expectation indexes, copies only handle identity,
+task number, state, current/base priority, and the live-state result into a
+bounded scalar array, and clears every original `pcTaskName`. It then releases
+the outer lock and reads the end timestamp. The reported duration therefore
+covers the complete outer-lock acquisition, snapshot, name canonicalization,
+scalar copy, and release window, not only the raw API call.
+
+The nested lock is valid only for this pinned implementation: the legacy
+dual-core Xtensa critical section is recursive, so the internal kernel-lock
+acquisitions in `uxTaskGetSystemState()` and `vTaskGetInfo()` can nest while
+the outer hold prevents TCB deletion. The bounded locked window contains no
+logging, heap allocation, blocking call, timer read, network, filesystem, UI,
+or other I/O. After release, all classification, comparison, and logging uses
+only the copied scalar records and stable expectation strings; the original
+TCB-backed names are never dereferenced.
+
+Only `eRunning`, `eReady`, `eBlocked`, and `eSuspended` are live for this
+measurement. A relevant `eDeleted` or `eInvalid` record may be logged after
+release as excluded, but it cannot increment a count, satisfy a priority,
+contribute to capture-above-all, establish either `swdraw` identity, or
+contribute to PASS. Its absence from the live count therefore produces the
+ordinary measurement-only FAIL result.
+
+The fixed storage is one 24-entry `TaskStatus_t` buffer at 36 bytes per entry,
+or 864 bytes of `.bss`; one 24-entry scalar canonicalization array at 24 bytes
+per entry, or 576 bytes of `.bss`; and the 128-byte expectation table in
+`.flash.rodata`. Trace support adds `uxTCBNumber` and `uxTaskNumber`, two
+32-bit words or 8 bytes, to every created TCB. That is per-TCB overhead, not a
+fixed `.bss` allocation; no runtime-statistics counter is present.
+
+The corrected fresh ESP-IDF 6.0.2 map reports 146,429 bytes of DIRAM, including
+25,584 bytes of `.bss`, 22,646 bytes of `.data`, 97,171 bytes of `.text`, and
+1,028 vector bytes. The application BIN is `0x16cd00` / 1,494,272 bytes, and
+the size tool reports a 1,494,161-byte total image before BIN padding. The
+identity-verifiable clean-parent `6619215` BIN is `0x16c280` / 1,491,584 bytes,
+so the corrected BIN is 2,688 bytes larger. That is the only parent size
+comparison claimed: the sanitized parent artifacts identity-verify the BIN,
+but no matching parent map/section artifact is used here. The net difference
+must not be attributed solely to the census because the corrected build also
+changes the timer-service configuration and compiler/linker reachability.
+These are build measurements, not physical memory-safety or J5-regression
+evidence.
+
+Rejected commit `5d5a1ef` was built as an exact clean app image but was never
+flashed. Its map pulled the strong FreeRTOS `timers.c` implementation through
+`event_groups.c`, and its ELF contained `prvTimerTask`, `xTimerQueue`, and a
+strong `xTimerCreateTimerTask`; this accidental observer task invalidated it as
+a bounded B5 census checkpoint. The corrected configuration disables software
+timers canonically. The corrected map contains no `timers.c` service
+implementation, and `Tmr Svc`, `xTimerQueue`, `prvTimerTask`, and
+`xTimerCreateTimerTask` are absent from the ELF/map.
+
+The post-release snapshot logs its returned count, 24-entry capacity, complete
+window duration, and only relevant application records with stable name,
+handle value, task number, copied state, current priority, and base priority.
+Core is intentionally omitted because it is not needed for the B5 priority
+verdict; stats formatting is not enabled to obtain `TaskStatus_t.xCoreID`.
+The verdict requires exactly one each of `audio_capture` at 7, `lvgl` at 6,
+`audio_writer` at 5, `app_cmd` at 4, `seg_upload` at 3, and `defer_net` at 3;
+exactly two live identity-distinct `swdraw` tasks at 3; and zero or one live
+`wifi_retry` at 3. The retained `wifi_retry` creation site is
+`schedule_reconnect()` in `main/wifi_manager.c`, which already guards its
+single task handle. Current and base priority must both match, and capture must
+be strictly above every listed non-capture task. A zero return (including
+FreeRTOS's insufficient-capacity result), any missing/extra live relevant task,
+duplicate live `swdraw` identity, or priority mismatch produces only a logged
+`FAIL`; it does not alter UI, Start availability, recording, network, uploader,
+or task lifecycle behavior.
+
+The first stopped B5 procedure is preserved under the ignored evidence root
+containing a sanitized-manifest subset at
+`device-audio-segments/evidence/b5-task-topology-20260806T043619Z`. OpenOCD and
+GDB were invoked. OpenOCD detected memory protection and automatically
+soft-reset the target, invalidating the live-topology procedure. The expected
+application task names and two distinct `swdraw` identifiers were observed
+only after that reset. Exact TCB current/base-priority mapping and the loaded
+recording run were not obtained, so the invalidated debugger attempt cannot
+establish B5. Cache-error and StoreProhibited records followed in a
+debugger-correlated sequence, but their exact cause is not established.
+
+The second stopped B5 procedure is preserved under the ignored evidence root
+containing a sanitized-manifest subset at
+`device-audio-segments/evidence/b5-task-topology-retry-20260806T061241Z`.
+Opening serial capture was followed by `USB_UART_CHIP_RESET`; OpenOCD and GDB
+invocation counts were both zero, no task census occurred, and this was not a
+second external-debugger attempt. During the resulting device boot, `phy_init`
+logged that it was saving new calibration data because of a checksum failure
+or outdated calibration data. That is device-initiated PHY/NVS activity,
+distinct from a host flash or storage-partition write; the log alone does not
+prove that persistence succeeded. The serial-open reset procedure establishes
+no task presence or absence. The later exact-`0b080e55` run used the
+firmware-census replacement measurement path successfully.
+
+Both ignored evidence roots contain sanitized-manifest subsets and private
+files, including `serial.raw.log` and `PRIVATE-SHA256SUMS.local`; they must be
+treated as private ignored evidence roots rather than wholly sanitized
+material. Raw serial and LAN/credential metadata must remain private.
+
+Future sanitized census evidence must alias or hash raw task-handle addresses
+while preserving proof that the two `swdraw` identities are distinct. Raw
+serial and LAN/credential metadata are not part of the shareable bundle.
+
+The source-backed table establishes the configured/requested ordering, but
+neither source nor the two stopped B5 procedures—one invalidated debugger
+attempt and one serial-open reset procedure—established both live `swdraw`
+workers or the effective runtime topology. Historical run
+`esp32s3-dev-130129668`
+physically exercised the 16,384-byte uploader buffer with concurrent capture,
+FATFS rotation, upload, display activity, and cleanup. It reported no I2S,
+recorder, writer, publication, or allocation failure and zero terminal gap and
+overflow counters, but its required live-task inspection and combined loaded
+live-task/K4 final procedure were not recorded.
+
+The later UI-lifecycle run `esp32s3-dev-430086770` failed B5 with terminal
+`local_gap_count=1` and `storage_overflow_count=1` after uploader backlog
+exhausted the FATFS reserve. Post-label rerun `esp32s3-dev-498737775` reported
+zero terminal gaps and storage overflows, a 21/1,024 ring high-water, no
+capture/writer failure, and a passing K4 result under active socket-write load.
+It did not prove both `swdraw` workers live, and K5 failed because no ACK
+preceded Stop, so that run did not establish B5. The change-sensitive label
+update does not alter task priority or affinity, and its loaded presence does
+not establish a B5 or E8 fix for that failed run. The prior exact-`466c826`
+primary `esp32s3-dev-273453801` then passed K4/K5 under concurrent display,
+capture, FATFS rotation, snapshot allocation, upload, and cleanup; ring
+high-water was `22/1,024`, terminal gaps/overflows were zero, and no I2S,
+recorder, writer, capture-resource, or allocation failure was observed. That
+was strong loaded run-scoped support but did not itself supply the complete
+live-task/`swdraw` proof.
+
+### Exact-`0b080e55` loaded B5/E8/J5 regression
+
+The authoritative evidence root is
+`device-audio-segments/evidence/b5-e8-j5-quick-regression-20260806T084240Z`.
+Its 13-entry `SHA256SUMS.sanitized` manifest defines the sanitized public
+subset, verifies fully, and has SHA-256
+`b0b19a580a1de530b0ecb0c7326e831122bc35cc5c1a07f63117c5605173a996`.
+The checkpoint is exact commit
+`0b080e55bf039d49db7b5c9baf3944a6e19e6f18`, app version `0b080e5`, and run
+`esp32s3-dev-520251847`, with a `94,119 ms` session duration.
+
+B5 is **Established / Pass for exact `0b080e55`**. The complete one-shot census
+returned 16 tasks within capacity 24 in `1,648 us`. Current/base priorities
+were `audio_capture` 7/7, `lvgl` 6/6, `audio_writer` 5/5, and `app_cmd` 4/4;
+two live identity-distinct `swdraw` tasks were each 3/3; and `seg_upload` and
+`defer_net` were each 3/3. `wifi_retry` count 0 passed its permitted 0..1
+expectation. The verdict reported a complete snapshot, capture above every
+listed live non-capture task, and distinct `swdraw` identities. Required
+startup ordering passed: I2S, recorder synchronization, the exact 4 MiB PSRAM
+ring, writer, and capture task preceded network/uploader work, and the ring
+preceded uploader scratch/snapshot allocation. The loaded capture, display,
+rotation, and upload checks passed; ring, scratch, snapshot, and uploader-task
+creation succeeded; no capture-path failure was observed; and terminal
+`local_gap_count=0` and `storage_overflow_count=0`. K4, K5, and K9 also passed
+under that load.
+
+E8 passed for all `9/9` full segments. Finalize-to-matching-ACK latency was
+`3.156 / 3.495333 / 4.040 s` minimum/mean/maximum. Every full WAV was exactly
+643,116 bytes, used 40 writes, completed exactly 643,116 request-body bytes,
+reported zero request-body FATFS reread, used retry 0, and had no failed write.
+Receiver indexes were exactly `1..10`, with no missing, duplicate, reordered,
+or checksum-invalid artifacts. Pending peaked at 1, returned to zero
+`1,970 ms` after Stop, and final cleanup completed `2,242 ms` after Stop.
+
+J5 passed for this bounded regression: the 4 MiB ring, 16,384-byte internal
+scratch, 643,116-byte PSRAM snapshot, and uploader task were created
+successfully, and uploader task-lifetime minimum free stack was 4,184 bytes.
+This does not create a heap threshold or establish broad memory safety,
+allocation-failure behavior, retry reload, or other induced failure/recovery
+paths.
+
+K4's operator result was exactly `No findings` across boundaries 1→2 through
+9→10. The sanitized manifest subset excludes receiver audio, so this remains
+operator-attributed, private-backed evidence rather than publicly replayable
+audio evidence. For K5, segment 4's matching ACK arrived `49,119 ms` before
+Stop while capture and the visible UI both remained Recording. For K9, one
+double-tap woke the sleeping display without emitting a Start or Stop command;
+after refresh, visible Uploaded/Pending `4/0` matched structured counts while
+the UI remained Recording.
+
+The approximately 65-second quick-run target overran because the single
+operator Stop arrived later; that does not invalidate the B5, E8, J5, K4, K5,
+or K9 results. This run lasted only `94.119 s`, so it does not establish K1;
+that is a run-scoped result and does not demote the prior exact-`466c826`
+primary recorded as the K1-K7/K9 pass. K8 remains deferred and unrun. Ten
+`HTTP_HEADER` buffer diagnostics occurred, one per successful POST, so the
+result is zero capture-path failures, not zero errors. Nine Wi-Fi disconnect
+notices occurred more than 11 minutes after successful cleanup during idle
+observation; zero occurred from Start through cleanup. E9/G5, G6, controlled
+G3 Offline presentation, retry/failure and recovery paths, durability, and the
+other documented normative gaps remain open. The overall demo remains
+**Partial / Unverified**.
+
+### Exact-`c7a0bfa` I3 normal-path and 80-minute run
+
+The August 11 privacy checkpoint is retained in the ignored private evidence
+roots
+`device-audio-segments/evidence/i3-log-privacy-20260811T034809Z` and
+`device-audio-segments/evidence/i3-ssid-log-privacy-20260811T034850Z`. The
+flashed application was built from exact commit
+`c7a0bfaf960aaf32b45be48de0c099d1c20d6e07`; the boot reported app version
+`c7a0bfa`. The private build verification passed `14/14` checks and identifies
+the 1,497,344-byte application BIN by SHA-256
+`e19e611e7f27bb23f1b0bbca2ea9294d226ecc4b8cee08c3e8977df730532c5d`
+and the application ELF by SHA-256
+`10140bcc32a467bc13f425c7306f62a6ca886a7316bdd30e0a869e9e4d215e83`.
+Those generated build artifacts and both evidence roots remain private and
+ignored.
+
+The single-open, DTR/RTS-disabled serial capture spanned boot, initial
+connection, and run `esp32s3-dev-476478792`. The operator observed connected
+Ready with Uploaded/Pending `0/0`, then physically started recording at
+`2026-08-11T04:20:58.017378+00:00` (`12:20:58.017378` CST). The device session
+remained recording until the operator physically pressed Stop at
+`2026-08-11T05:41:14.491863+00:00` (`13:41:14.491863` CST). The device Stop
+boundary reported `session_duration_ms=4,816,645`, or `80 min 16.645 s`, with
+no intervening stop or restart. No mid-run visual Recording/count observation
+was recorded.
+
+The device finalized exact indexes `1..480`: indexes `1..479` were each
+`10,048 ms`, and final partial index 480 was `3,648 ms`, 233,472 PCM bytes, and
+58,368 frames. The terminal stopped record reported
+started/finalized/enqueued `480/480/480`, uploaded 479 at that instant, and
+retry/local-gap/storage-overflow counts `0/0/0`. Index 479 ACKed 796 ms after
+Stop. Final index 480 finalized 1,067 ms, ACKed 1,996 ms, and completed cleanup
+2,282 ms after Stop; pending then remained zero. The operator subsequently
+reported `Complete`, Uploaded 480, Pending 0. These UI facts are
+operator-attributed rather than screenshot evidence, and the intermediate G6
+`Stopped · finalizing` presentation was not observed.
+
+The receiver run namespace contains 480 WAVs, 480 per-segment summaries, and
+one run summary. Independent verification found exact indexes `1..480`, zero
+missing, duplicate, checksum, format, or metadata mismatches, and
+`proof_pass=true`. Receiver PCM totals `4,816.640 s`, 5 ms below the device
+monotonic duration. The private lossless ordered concatenation is decoded-PCM
+byte-identical to the ordered sources; its container SHA-256 is
+`9a47254a56ae5ff1fdb49c8392cd58715b3d34df612c3d3b42cf88161fe82e3c`
+and its ordered PCM SHA-256 is
+`04ac53f41a60b5466e30b3d66af4679d3d4e396cd14e817b429a72615c515912`.
+No listening result was recorded, so this integrity result does not establish
+K4.
+
+This run passes K1, K2, K3, K6, and K7. There were 478 matching ACKs before
+Stop, which provides device-side recording/upload concurrency support, but the
+missing mid-run visual Recording/count observation leaves K5 Not Established
+for this run. Structured pending counts matched
+`finalized_count - acked_count`, peaked at 2, and reached the terminal zero
+1,996 ms after Stop. The nonempty final partial also ACKed 1,996 ms after Stop.
+K4 listening, K8 outage/catch-up, and K9 sleep/double-tap were not performed
+for this run.
+
+The same run **fails E8**. Of 479 nominal full segments, only `467/479` had a
+finalize-to-matching-ACK interval below 10,000 ms. Latency was
+`2,014 / 3,823.864 / 6,036 / 17,815 ms` minimum/mean/p95/maximum; indexes
+112-114, 125-131, and 180-181 were the twelve failures. No impairment was
+intentionally induced, device records contain no Wi-Fi disconnect or upload
+retry, and a bounded receiver-health sample was `423/423` HTTP 200 responses
+with zero sample errors from `12:24:31.112` through `13:34:57.321` CST. That
+health window does not cover the first or final minutes of the run and is not
+claimed as full-window reachability proof. The long run therefore strengthens
+run-scoped K evidence but does not establish reliable E8 behavior.
+
+For the normal path actually observed, the private exact-value scan found zero
+configured SSID, password, and token occurrences in both the private capture
+and sanitized log. It also found zero exact-tag ESP-IDF `wifi` records, zero
+legacy SSID-bearing application station-start records, one network-neutral
+station-start record, and one application connection record. No application
+disconnect, reconnect-scheduled, or second connection record occurred because
+the required disconnection/reconnection procedure was not performed. The
+overall verifier therefore correctly reports `FAIL`, and I3 remains
+**Implemented / Unverified** rather than passed.
+
+The following SHA-256 values identify the non-payload evidence reports without
+reproducing private serial/audio content, credentials, the token, or the LAN
+endpoint:
+
+| Evidence report | SHA-256 |
+| --- | --- |
+| `serial.sanitized.log` | `d79385dd812bc99b0f8b17a36518a72c60aac7738810f94ec81981c9d454dfbc` |
+| `serial-capture-ready.sanitized.json` | `bd03fe34b87dc6be31e3f8e1f87d797d9d6be44c516933787b468767f4a1e029` |
+| `serial-capture-end.sanitized.json` | `c88bbbdccf83e1e29e82ca5cd45fd3596c2ffb50bc3907e7d5b79cd51b8ec46f` |
+| `i3-verification.sanitized.json` | `b82674eaae2db23dd4556f5cb7f9e91699810e3d69aeecbad86a25dbf3de1c80` |
+| `rotation-build-verification.json` | `ec3ba86e7badc8e9220a4313e13234c7df9f96b65f1b6318e0f63138cfaef54d` |
+| `receiver-health-summary-1335.json` | `b11018dc89b5a1da5f60a6f7bf1aced321b730ceb4acbb0a39c0bea08cd007f6` |
+| `receiver-terminal-verification-index480.json` | `91c25e619d274ffe1296b1c61fb7755bb6b03840690009349609496d2101e57b` |
+| `esp32s3-dev-476478792-lossless-ordered.validation.json` | `0f5d0fdb9bac5d95278151a2ebe7b43c733dc4aac979b1824dc32aaeb9c69a88` |
+
+## 10. Configuration and secret boundaries
+
+Device values come from ESP-IDF **Project Runtime Configuration** and are kept
+in local, Git-ignored `sdkconfig`:
+
+| Kconfig symbol | Purpose |
+| --- | --- |
+| `CONFIG_WIFI_MANAGER_SSID` | One station SSID |
+| `CONFIG_WIFI_MANAGER_PASSWORD` | Station password |
+| `CONFIG_RUNTIME_CONFIG_CLOUD_AUDIO_SEGMENT_URL` | Segment POST URL |
+| `CONFIG_RUNTIME_CONFIG_DEVICE_ID` | Non-secret device identity |
+| `CONFIG_RUNTIME_CONFIG_COLLECTION_TOKEN` | Shared demo collection token |
+| `CONFIG_AUDIO_SEGMENT_SECONDS` | Fixed nominal whole-buffer-aligned segment target; agreed default 10 seconds |
+| `CONFIG_STORAGE_MOUNT_POINT` | Single wear-levelled FATFS VFS mount point |
+| `CONFIG_STORAGE_PARTITION_LABEL` | Internal-flash FATFS partition label |
+| `CONFIG_STORAGE_MAX_FILES` | Eight-file VFS limit for concurrent writer, uploader, scan, and metadata work |
+
+Tracked `sdkconfig.defaults` enables heap-backed FATFS long filenames with a
+64-character component limit, selects 4,096-byte FATFS and wear-levelling
+sectors, and the mount uses `CONFIG_WL_SECTOR_SIZE` as its allocation unit.
+This supports `segment_000001.meta.json` and its temporary form without placing
+credentials in tracked configuration. The mount uses two FAT copies and allows
+eight open files, covering the active writer, uploader, directory scan, and
+metadata operations that may overlap. FATFS hot-I/O buffers use internal RAM
+to prioritize storage throughput for E8.
+
+For the bounded B5 census, tracked defaults enable the FreeRTOS trace facility
+and canonically disable `CONFIG_FREERTOS_USE_TIMERS`. Runtime statistics,
+stats-formatting functions, `vTaskList()`, and core-ID table formatting remain
+disabled. The ignored local `sdkconfig` carries the same non-secret build
+options alongside operator-owned credentials; it remains untracked. This
+suppression removes the FreeRTOS timer-service observer task; it does not alter
+LVGL's own internal `lv_timer` mechanism.
+
+The uploader owns one fixed 16,384-byte internal-DRAM I/O buffer and one derived
+643,116-byte PSRAM snapshot for its lifetime. Each full 16,384-byte load chunk
+corresponds to four configured 4,096-byte FATFS sectors, updates SHA, and is
+copied into the snapshot during the single full-WAV pass. Body slices return
+through the internal buffer for the unchanged network call path; the separately
+bounded ACK uses only the first 2,048 bytes of that internal allocation. The
+snapshot capacity remains derived from `CONFIG_AUDIO_SEGMENT_SECONDS` and the
+whole-slot rotation rule rather than a rounded KiB limit.
+
+Upload is enabled only when SSID, password, endpoint, and token are all present.
+The current same-LAN URL is configuration, not a second protocol. Public
+Internet use would require HTTPS and is outside this same-LAN acceptance setup.
+The `<host>` shown in tracked documentation is a placeholder; ignored
+`sdkconfig` must contain the actual operator-selected receiver host. Test work
+does not assign or change host, device, access-point, or router network
+settings. If that configured endpoint is unreachable, testing pauses for
+operator direction.
+
+The receiver requires a nonblank `CLOUD_COLLECTION_TOKEN` matching the device
+token and reads the optional `CLOUD_AUDIO_SEGMENT_DIR` environment variable.
+It fails closed with HTTP 503 before artifact creation when its token setting
+is absent or blank. No real password or token value belongs in source, tracked
+defaults, documentation, test output, responses, or logs. Logs may contain
+non-secret device/run IDs, segment indexes, counters, and artifact paths.
+
+Receiver token enforcement for I4 is implemented and covered by tests.
+**Implemented / Unverified (I3).** I3 covers the complete captured firmware
+log, not only application-owned records. A redacted audit of all 19 existing
+raw serial logs found 60 configured-SSID value occurrences from exactly two
+paths: 26 old `wifi_manager` station-start records and 34 ESP-IDF `wifi` INFO
+association records. It found no configured-password or configured-token value
+occurrence and no third exercised SSID-value path in those captures. The
+`runtime_config` warnings such as `Wi-Fi SSID is empty` report only absence and
+do not render a configured value.
+
+`wifi_manager` now emits a network-neutral station-start record. Before
+`esp_wifi_init()`, it sets the exact `wifi` tag to `ESP_LOG_NONE`. ESP-IDF 6.0.2
+installs the driver's default tag level in an earlier application-startup
+constructor specifically so an application may override it before
+`esp_wifi_init()`; that constructor also creates the tag entry that this call
+updates. Reconnect does not reset the tag.
+
+A linked archive, relocation, map, and ELF audit found 29 linked SSID-value
+format sections in the binary Wi-Fi driver: 2 error, 2 warning, 1 info, 11
+debug, and 13 verbose. All 29 caller paths resolve exclusively to `wifi_log`,
+whose literal tag is `wifi` and whose OS adapter target is `esp_log_writev`.
+No SSID-rendering caller resolves to an early, DRAM, ROM-print, direct-print,
+mixed, or unresolved path. The current ESP-IDF log version 1 implementation
+applies the dynamic exact-tag filter for `esp_log_writev` in every context. The
+current build enables dynamic tag control with the cache-and-linked-list
+implementation, and a compile-time guard rejects log version 2 or a
+configuration that disables dynamic or per-tag control. `ESP_LOG_NONE`
+therefore blocks every discovered SSID-rendering binary-driver path; warning or
+error would not.
+
+All diagnostics from the exact ESP-IDF `wifi` tag are now unavailable.
+Application-owned `wifi_manager` connection, reconnect, and error records and
+every other tag remain at their configured levels. `wifi_manager` still copies
+the configured SSID and password into `wifi_config.sta`, passes it to ESP-IDF,
+and retains the existing station mode, connection, reconnect, upload, UI, and
+network flow. Source inspection, the linked-image audit, and an ESP-IDF 6.0.2
+build establish the software implementation. The exact-`c7a0bfa` physical
+capture above now establishes boot, initial-connect, and recording-session
+privacy on the observed normal path. It did not include a disconnection and
+reconnection, so the complete I3 physical procedure remains unverified.
+
+## 11. Verification strategy
+
+### Software gates
+
+| Scope | Gate | What it establishes |
+| --- | --- | --- |
+| Documentation | Relative links/Markdown inspection and `git diff --check` | Document integrity only. |
+| Receiver | `python -m pytest -q cloud/tests` | Valid upload, ACK, artifacts, idempotence, gaps, counters, canonical WAV completeness/consistency rejection without artifacts, validation/token rejection without artifacts, different-checksum 409 diagnostics, and injective/path-safe run-ID mapping with exact identity preservation and length rejection. |
+| Firmware | `idf.py build` in an activated ESP-IDF environment | Source/configuration compile; no hardware behavior. |
+
+### Physical proof
+
+The quick smoke run records about 65 seconds and should produce six nominal
+full segments plus one partial. It is a setup check, not the entire proof. The
+primary normal-Wi-Fi run covers K1-K7 plus K9. A separate secondary outage run
+covers K8, and targeted checks supply any A1-J5 evidence not established by
+those runs. The prior exact-`466c826` primary `esp32s3-dev-273453801`
+physically passed K1-K7 and K9. K8 is explicitly deferred; it was not run and
+has not passed. Neither that prior primary nor the successful positive-path
+second-session check alone completes the demo. The later exact-`0b080e55`
+physical checkpoint `esp32s3-dev-520251847` establishes B5 and repeats
+E8/J5/K4/K5/K9 successfully under the census-enabled loaded topology. Its
+`94,119 ms` duration does not establish K1, so the prior exact-`466c826`
+primary remains the recorded K1-K7/K9 pass; evidence is not combined into a
+same-build K1-K9 claim.
+
+Evidence should include the run ID, receiver `summary.json`, ordered WAV files,
+timestamped device lifecycle records, observed UI counts and states, timing,
+and the listening result. Store evidence outside tracked source or in an
+ignored local location, and sanitize credentials before sharing it. The
+exact-`c7a0bfa` normal-path capture passed the exact-value scan, but the
+remaining I3 disconnection/reconnection capture must repeat that scan and the
+exact-tag/application-lifecycle checks before I3 can pass.
+
+Normal-Wi-Fi checks use the configured fixed same-LAN receiver while it remains
+continuously reachable, with no intentionally induced impairment and zero
+pending segment WAVs, sidecars, temporary sidecars, or upload/cleanup
+reservations at run start. Use these reproducible procedures:
+
+| Check | Procedure and pass condition |
+| --- | --- |
+| I3 | Capture sanitized serial output from boot through initial connection, at least one disconnection and reconnection, and a recording/upload session. Search the unredacted local capture for the exact configured SSID, password, and token values without copying those values into shared output. Require zero matches in application and ESP-IDF records, confirm the network-neutral application station-start record remains, confirm no exact-tag `wifi` driver record appears, and confirm application-owned connection/reconnect/session behavior still occurs. Retain only redacted evidence. This checkpoint remains Implemented / Unverified until that observation passes. |
+| B5 | Capture the one-shot `task_census_snapshot`, relevant `task_census_entry` and `task_census_check` records, and final `task_census_verdict` before `defer_net` deletes itself. Require a nonzero complete snapshot within capacity; exactly one live `audio_capture` at current/base 7, one live `lvgl` at 6, one live `audio_writer` at 5, one live `app_cmd` at 4, two live identity-distinct `swdraw` tasks at 3, one live `seg_upload` at 3, one live `defer_net` at 3, and zero or one live `wifi_retry` at 3; and capture strictly above every listed live non-capture task. Treat only Running, Ready, Blocked, or Suspended as live; Deleted or Invalid entries are excluded and cannot contribute to PASS. In sanitized evidence, alias or hash handle addresses while preserving distinct-identity proof. Also inspect startup order: I2S plus the exact 4 MiB PSRAM ring, recorder synchronization, writer, and capture task initialize before uploader/network startup. During concurrent display, rotation, and upload load, observe no I2S read, ring allocation/publication, writer, recorder, or capture-task failure. The terminal same-run metadata/summary must report `local_gap_count == 0` and `storage_overflow_count == 0`; repeat K4, K5, and K9 under that load. A census PASS without the loaded physical checks does not establish B5. |
+| E8 | For each nominal full segment in the normal-Wi-Fi run, pair the same-run/index `segment_event=finalized` and `segment_event=acked` records. Subtract their `event_monotonic_ms` values; every finalize-to-matching-ACK interval is less than 10 seconds. Preserve the matching writer-segment and uploader-attempt aggregate records to identify which existing stages consumed the interval; those records diagnose but do not replace the pass condition. For each uploader attempt, retain the bounded socket-write call count, exact-success completed bytes, single-call maximum, reporting-only over-1-second count, failure ordinal, last signed return, and negative-return `errno`; compare their internal consistency without treating them as a timeout or behavior gate, and do not infer call-delay distribution beyond the recorded maxima and defensible lower bounds. With the 16,384-byte internal scratch and derived 643,116-byte PSRAM snapshot, record both allocation successes plus internal/PSRAM free and largest-block diagnostics; require a current full WAV to use one 643,116-byte POST, 40 writes, 643,116 completed bytes, and zero request-body `wav_fread_total_us`. Exercise load/hash, POST, matching ACK, cleanup, and retry reload behavior; require every emitted task-lifetime `uploader_task_min_free_stack_bytes` minimum to remain at least 2,048 bytes and repeat the B5 loaded capture/listening gates without imposing a new arbitrary heap threshold. |
+| G5 / E9 | While Wi-Fi remains connected and capture continues, inject representative retryable failures after the Wi-Fi gate: SHA/WAV access, HTTP-client initialization/open/write/status/read, and mismatched ACK. For each, the WAV and canonical sidecar remain, the pending count stays nonzero, and `Upload error` appears without leaving the current lifecycle state. Record the bound run/index; reconnect, retry start, Stop, refresh, sleep/wake, and an unrelated ACK must not clear it. The same run/index matching ACK must clear it before cleanup, and a pure disconnected Wi-Fi wait must not raise it. The source path is implemented; this fault-injection procedure remains physically unverified. |
+| F7 | Before K8, use the boot `esp_vfs_fat_info()` record to verify usable free space is at least 5,210,464 bytes and inspect that no segment artifacts or reservations pre-exist. Raw partition size is not a pass condition; K8 is the deciding live capacity test. |
+| K1 | In the primary run, the same-run `session_event=stop_boundary` reports `session_duration_ms >= 120000`, with no intervening session stop or restart. |
+| K2 | Read terminal `finalized=T` from the same-run `session_event=stopped` record and require `T >= 1`. Same-run `segment_event=finalized` records must contain each index `1..T` exactly once. Receiver WAVs, per-segment summaries, and `summary.json` must independently describe exactly `1..T`, with matching received count, first/last indexes, and zero missing or duplicate indexes. |
+| K3 | Read `session_duration_ms` from the same-run `session_event=stop_boundary` record. Sum each receiver WAV's PCM duration as `frame_count / sample_rate * 1000`; the absolute difference from the device monotonic duration must be at most 1,000 ms. The device interval starts immediately after the first WAV opens successfully and ends when Stop acquires the recorder/session lock. |
+| K4 | Play receiver WAVs in index order without crossfade, inserted silence, or overlap. Listen across every adjacent boundary and record the listener, run ID, boundary pair, and result; every boundary must have no obvious gap, corruption, or repeated audio. |
+| K5 | Before the Stop boundary, require at least one same-run matching `segment_event=acked` while recorder and UI evidence both remain Recording, with no stop or error transition. Repeat while display and upload work are concurrent for B5. |
+| K6 | Filter current-run finalize/ACK records and verify each structured `pending_count` equals `finalized_count - acked_count`. It never exceeds 2, and the ACK event that returns it to zero has `event_monotonic_ms` no more than 15,000 ms after the same-run `session_event=stop_boundary` value. Receiver summary update times and the post-finalization `session_event=stopped` log prefix are not the event-time source. |
+| K7 | On normal Wi-Fi, press Stop after at least one buffer has entered a new segment and before its full boundary. For that nonempty final partial, subtract the same-run Stop-boundary `event_monotonic_ms` from the matching ACK event value; the result is no more than 15,000 ms. |
+| K8 | Before the secondary Start, inspect the device and confirm no pending WAV, canonical or temporary sidecar, or upload/cleanup reservation remains. While recording, wait for the same-run event counts to show `pending_count == 0`, disconnect Wi-Fi for 60 continuous seconds, and verify recording continues. After reconnection, the same formula must reach zero within 60 seconds while capture is still active. Record disconnect/reconnect times, every pending transition, drain time, ordered receiver artifacts, and the boundary-continuity result. |
+| K9 | During the primary run, let the screen sleep, double-tap once, and verify no Start or Stop action occurs. After the 200 ms UI refresh, the awake screen must still show Recording and counts equal the latest same-run structured uploaded/pending counts. |
+
+At 64 KB/s of real-time PCM production, K8 requires roughly **128 KB/s before
+protocol overhead**, about **2× real time**, to clear a 60-second backlog while
+another 60 seconds is recorded. This catch-up test is intentionally stronger
+than E8's unimpeded per-segment close-to-ACK limit.
+
+Targeted storage-safety evidence must also show that an active WAV is never
+posted; Start is rejected while upload or ACK cleanup owns the namespace and
+succeeds after cleanup; HTTP failure preserves the WAV and canonical sidecar;
+a reboot resumes a closed segment; and a valid temporary sidecar is promoted.
+After review and separate authorization on a board whose pending audio may be
+destroyed, explicitly run `idf.py storage-flash` once to convert/provision the
+empty wear-levelled FATFS volume and confirm it mounts. Then create a pending
+finalized segment, run ordinary `idf.py flash`, reboot, and verify that storage
+survives and recovery uploads it. Separately inject a mount failure without
+running the destructive target; require the visible startup error and compare
+the storage partition before and after to prove it was unchanged.
+
+With the priority-7 capture/priority-5 writer topology, inspect the live
+application task priorities and repeat K4, K5, and K9 under concurrent display,
+rotation, and upload load.
+For G7/G9, physically Stop with work pending and require `Stopped · uploading
+N` while ACKs remain. When an ACK reduces `pending_count` to zero but artifacts
+or a reservation remain, require `Stopped · finalizing`, not Complete. Only
+after the matching `segment_event=segment_cleanup_complete` and an empty
+artifact/reservation inspection may `Complete · N segments uploaded` and Start
+become available. Repeat once with Wi-Fi lost after Complete and require the
+lifecycle to remain Complete while Start stays disabled. Reconnect, start the
+next session successfully, and require fresh zeroed current-session counts with
+no stale upload-error latch. The prior exact-`466c826` primary established the
+cleanup-gated Complete result, and its secondary `esp32s3-dev-520476772`
+established the positive
+second-Start-after-Complete path with a distinct run ID and reset counts, so G7
+and G9 pass run-scoped. The intermediate G6 `Stopped · finalizing` observation,
+an operator attempt to Start before Complete, and Wi-Fi-lost-after-Complete
+subprocedures remain unverified. Interaction latency produced secondary
+indexes `1..7`; index-1-only was an extra procedure, not a G9/spec condition.
+
+K1-K9 are necessary but are not sufficient by themselves. No software-only
+result can mark the demo Complete: every A1-J5 requirement needs its applicable
+evidence and every K1-K9 condition needs physical-board evidence.
+
+## 12. Current implementation status and known gaps
+
+The overall demo remains **Partial / Unverified**. The bounded uploader
+snapshot correction physically passed E8 and J5 for the prior exact-`466c826`
+physical checkpoint. The later exact-`0b080e55` checkpoint establishes B5 and
+repeats E8, J5, K4, K5, and K9 successfully under the census-enabled loaded
+topology. Those short checkpoints do not establish repeatability: the August
+10 exact-current 30-minute default-power-save run failed E8 for `22/182` full
+segments and failed K6 with pending peak 4. The sole-variable `WIFI_PS_NONE`
+comparison also failed E8 and K6, so it was rejected. E8/K6 reliability, K8,
+wider retry/failure and recovery paths, all A1-J5 requirements, and overall
+completion remain open. The subsequent 5-second per-operation no-progress
+timeout and one fast connected retry build successfully and physically retain,
+retry, and drain one body-timeout segment. The clean exact-candidate run
+`esp32s3-dev-261994791` then preserved all exact indexes `1..79` and passed K7,
+but failed E8 for segments 57 through 65 and failed K6 with pending peak 3.
+The safe retry correction is therefore retained without claiming a normal-link
+latency fix. The later exact-`c7a0bfa` 80-minute run passed K1, K2, K3, K6,
+and K7 for exact indexes `1..480`, but failed E8 at `467/479` with a 17,815 ms
+maximum. Its normal-path privacy scan was clean; absent disconnect/reconnect
+evidence keeps I3 Implemented / Unverified. K4, K5, K8, and K9 were not
+established for that run, so it is not a same-build K1-K9 result and does not
+complete the demo.
+
+| Area | Status | Evidence or gap |
+| --- | --- | --- |
+| Board, display, microphone/I2S, wear-levelled FATFS initialization | **Implemented; prior exact-`466c826` run-scoped physical support** | The prior exact-`466c826` primary `esp32s3-dev-273453801` exercised the target board, FATFS, display, microphone/I2S, Wi-Fi, snapshot uploader, and receiver concurrently with no disconnect, panic, reset, capture/writer/allocation failure, gap, or overflow. J4 passes with qualification; wider acceptance remains open. |
+| PSRAM ring and writer startup | **Implemented; physical support at exact `466c826` and `0b080e55` checkpoints** | The fixed 4 MiB ring and priority-5 writer initialized before upload work in both checkpoints. The exact-`0b080e55` startup-order and loaded checks passed, and its complete one-shot census returned 16 tasks within capacity 24 in `1,648 us`. |
+| PCM WAV creation, Stop boundary, and nominal 10-second rotation | **Implemented / Unverified** | The prior exact-`466c826` primary produced fourteen 10.048-second full segments plus one 512 ms Stop partial, exact indexes `1..15`, a 4 ms duration difference, and K4 `No findings`. D1-D3/D5-D6/D8 and I5/I6 retain that prior run-scoped support; exact sample-level F8 admission-boundary proof remains incomplete. |
+| STA Wi-Fi, status, and Start gate | **Implemented / Unverified** | E3 passed in the prior exact-`466c826` primary through observed Connecting/Start-disabled then Connected/Ready/Start-enabled states. G4 passed; controlled Offline presentation was not exercised, so G3 remains incomplete. |
+| Capture priority / B5 | **Established / Pass for exact `0b080e55`** | The complete census passed with `audio_capture` 7/7 above `lvgl` 6/6, `audio_writer` 5/5, `app_cmd` 4/4, two distinct `swdraw` tasks at 3/3, `seg_upload` 3/3, `defer_net` 3/3, and permitted `wifi_retry` count 0. Startup order and the loaded capture/display/rotation/upload checks passed with zero capture-path failures and terminal gap/overflow counts zero; K4/K5/K9 also passed. The two earlier stopped procedures remain preserved as failed history. |
+| Storage/ring failure / F6 | **Implemented / Unverified** | Source behavior and historical `esp32s3-dev-430086770` storage-exhaustion support remain. F6 was not exercised in the prior exact-`466c826` run, and wider fault coverage remains unverified. |
+| Sequential upload and closed-file isolation | **Implemented; E7 Pass** | In the prior exact-`466c826` checkpoint, one worker delivered and cleaned exact retry-zero FIFO indexes `1..15` and then `1..7`. Lowest-index selection and active-WAV exclusion remain implemented; oversized-file blocking and retry reload still require physical fault testing. |
+| E8 uploader diagnostics, snapshot, and no-progress timeout | **Fault path verified; normal E8 reliability open** | The prior primary passed `14/14` and exact `0b080e55` passed `9/9`, but the August 10 exact-current 30-minute default arm passed only `160/182` and the rejected `WIFI_PS_NONE` arm passed `173/183`. Auxiliary run `esp32s3-dev-994774787` retained and retried a timed-out segment safely. Clean candidate `esp32s3-dev-261994791` passed only `69/78`. The later exact-`c7a0bfa` 80-minute run passed K6 with pending peak 2, but still failed E8: `467/479` full segments passed and the maximum was `17,815 ms`. These runs do not establish reliable normal-link E8 behavior. |
+| Uploader scratch/snapshot allocation | **Physically passed for bounded correction and exact-`0b080e55` regression** | Exact `0b080e55` repeated successful ring, 16,384-byte scratch, 643,116-byte snapshot, and uploader-task creation with a 4,184-byte minimum free stack. No heap threshold, broad memory-safety conclusion, or verified allocation/retry failure behavior is inferred. |
+| Finalized retention / F1 | **Partial / Unverified** | Prior exact-`466c826` primary indexes `1..15` and secondary indexes `1..7` remained through matching ACK and cleanup, strengthening qualified run-scoped support. The prior panic-reboot result still leaves pre-ACK reboot readability and filesystem/power-loss durability incomplete. |
+| ACK-driven deletion / F2 | **Implemented; physically passed** | In the prior exact-`466c826` checkpoint, matching ACK drove exact WAV/sidecar cleanup for primary `1..15` and secondary `1..7`. Cleanup-failure retry without reposting remains statically implemented but physically untested. |
+| Retry metadata and interrupted commit recovery | **Implemented / Unverified** | Canonical metadata is write-once, retries update RAM/headers, and a valid temporary sidecar can be promoted; failure/reboot behavior needs physical proof. |
+| Interrupted empty active-WAV cleanup | **Implemented / physically passed for the exact zero-byte case** | A complete read-only August 10 pre-image parsed to the sole artifact `segment_000005.wav` at zero bytes with no sidecar. App-only flash SHA-256 `588bcac2e60f18a4031ce6fba974d69d1ce21dcd39b4cf70d08326168669b586` emitted one recovery event at `1,609 ms`, made no HTTP attempt for index 5, and a second complete partition image parsed empty. Nonzero, sidecar-bearing, and size-ambiguous negative cases remain source-preserved but physically untested. |
+| Reboot/no-discard durability / F3/F5 | **Partial / Unverified** | Prior exact-`466c826` ordered delivery and cleanup strengthen run-scoped F5 no-loss support. Scanning/recovery and non-formatting mount failure exist, but recovery/fault injection was out of scope and wider power-loss/filesystem durability plus F3 remain unresolved. |
+| Sixty-second outage capacity / F7 | **Partial / Unverified** | The prior exact-`466c826` checkpoint's empty FATFS reported `7,237,632` usable free bytes, passing the `5,210,464`-byte K8 precondition. The 60-second outage/catch-up run is explicitly deferred and was not performed. |
+| Lifecycle and primary acceptance evidence | **Partial / Unverified overall** | The prior exact-`466c826` primary remains the recorded K1-K7/K9 pass. Exact `0b080e55` establishes B5 and repeats short-run K4/K5/K9 evidence. Exact `c7a0bfa` adds an 80-minute K1/K2/K3/K6/K7 pass for `1..480`, but fails E8; absent mid-run UI evidence leaves K5 Not Established, and K4/K8/K9 were not exercised. Reliable E8, K8, wider retry/failure behavior, durability, and overall completion remain open. |
+| Minimal receiver | **Implemented / receiver-tested** | Route, fail-closed token validation, canonical complete-payload validation before artifact creation or acknowledgment, idempotence, artifacts, summaries, conflict handling, and the injective/path-safe run-directory mapping are covered by the 39-test receiver gate. This does not establish physical-board or demo-wide verification. |
+| Start/Stop-only interface | **Implemented** | No Play or local playback path remains. |
+| Wi-Fi status and upload counts | **Implemented / Unverified** | E3 and G4 passed in the prior exact-`466c826` primary; its Recording counts matched structured `7/0`, and Complete reached `15/0`. Exact `c7a0bfa` began from operator-observed connected Ready `0/0` and ended at Complete `480/0`, matching terminal ACK/cleanup state. Count presentation is strengthened, but the new evidence is operator-attributed without a screenshot and controlled Offline plus complete G3/G5 behavior remain incomplete. |
+| Upload error status | **Implemented / Unverified** | `Upload error` was observed after Stop and absent after final drain, while exact-identity source behavior remains implemented. Continuous visual persistence through the matching ACK was not observed and the fault matrix was unrun, so E9/G5 remain Not Established. |
+| Post-Stop progression / G6/G7 | **G7 Pass, run-scoped; G6 Not Established** | Prior exact-`466c826` ACK/cleanup events and observed Complete `15/0` pass the cleanup-gated G7 result run-scoped. Exact `c7a0bfa` repeated terminal ACK/cleanup through index 480 and operator-observed Complete `480/0`. `Stopped · finalizing` was not observed, so G6 remains Not Established. |
+| Second-session storage safety / G9 | **Pass, run-scoped** | The prior exact-`466c826` secondary `esp32s3-dev-520476772` started after primary Complete with a distinct ID and reset counts, then drained exact indexes `1..7` to Complete `7/0`. No Start-before-Complete attempt or Wi-Fi-lost-after-Complete procedure occurred; index-1-only was an extra missed procedure, not a G9 requirement. |
+| Firmware run identity / H2 | **Partial** | The boot-relative run ID distinguishes Starts within one boot but is not guaranteed unique across reboot. |
+| Receiver run namespace / H3 | **Implemented** | Canonical lowercase IDs remain compatible; every other accepted exact UTF-8 ID has a disjoint hex directory, with alias/path/case tests. |
+| Completion UI | **Implemented; run-scoped physical pass** | The prior exact-`466c826` primary and secondary support G7/G9 through Complete after exact ACK/cleanup and a second session. Exact `c7a0bfa` repeated the G7 Complete result at operator-observed `480/0` after final ACK/cleanup, but did not run a second session and adds no G9 evidence. Session Complete is not A2 demo completion; G6 remains open. |
+| Configuration and secret handling | **Implemented / Unverified** | Receiver token enforcement fails closed and local `sdkconfig` is ignored. Exact `c7a0bfa` physically passed the boot/initial-connect/session normal-path scan: configured SSID/password/token exact-value counts were zero in private and sanitized captures, the network-neutral application station-start record remained, and the exact ESP-IDF `wifi` tag count was zero. No disconnect/reconnect occurred, so full I3 application reconnect-flow evidence remains unrun and I3 does not pass. |
+| Display sleep and double-tap wake | **G8/K9 Pass; repeated on the clean candidate** | The prior exact-`466c826` primary passed at counts `7/0`, exact `0b080e55` repeated at `4/0`, and clean candidate `esp32s3-dev-261994791` again woke during Recording with operator-observed `37/0` matching structured counts and no command. |
+| Prior exact-`466c826` K acceptance set | **K1-K7 and K9 Pass; K8 Not Established / deferred** | Primary duration, exact artifacts, duration agreement, K4 listening, upload overlap, bounded backlog, final-partial timing, and sleep/wake/count checks passed. No outage/catch-up test was run. |
+| Exact-`c7a0bfa` acceptance subset | **K1/K2/K3/K6/K7 Pass; E8 Fail; K4/K5/K8/K9 Not Established for this run** | The 4,816,645 ms run delivered exact indexes `1..480`, receiver audio differed by 5 ms, pending peaked at 2 and returned to zero 1,996 ms after Stop, and the 3,648 ms final partial ACKed at the same 1,996 ms boundary. Although 478 ACKs preceded Stop, no mid-run visual Recording/count observation was recorded, so K5 is not established. E8 passed only `467/479` full segments with a `17,815 ms` maximum. No K4 listening, K8 outage, or K9 sleep/wake procedure was performed. |
+| A1-J5 plus K1-K9 completion gate | **Partial / Unverified** | K8, E9/G5, G6, controlled G3 Offline presentation, durability/recovery, and other normative gaps remain; the demo must not be declared complete. |
+
+## 13. Key tradeoffs
+
+| Choice | Demo benefit | Accepted cost |
+| --- | --- | --- |
+| HTTP files instead of WebSockets | Playable artifacts, simple retries and debugging | Roughly one request every 10 seconds, not sample-level live latency |
+| Uncompressed WAV/PCM | No codec risk and universal cloud readability | About 640 KB per nominal segment |
+| Nominal 10-second whole-buffer segments | Frequent feedback without splitting admitted buffers | Current full segments are 10.048 seconds; may cut through words |
+| Fixed 4 MiB PSRAM ring with one bounded-batch writer | Removes filesystem latency from priority-7 capture, reduces append overhead, and absorbs ordinary uploader contention | Reserves 4 MiB for the demo and may wait for up to 8 published slots during recording |
+| One sequential uploader with advisory wake queue | Authoritative lowest-index ordering and simple ownership | No parallel upload acceleration |
+| One bounded task-lifetime uploader snapshot | Removes the measured request-body FATFS reread while preserving the internal-buffer socket path; the prior exact-`466c826` physical build passed E8 `14/14` with measured allocation headroom | Reserves 643,116 bytes of PSRAM at the current configuration; retry reload, allocation failure, oversized-file blocking, and induced failures remain unexercised |
+| Wear-levelled FATFS plus metadata sidecars | Reboot-visible queue, two FAT copies, and a bounded 60-second budget without another service | Conversion is destructive; usable-space boot proof, power-loss evidence, and K8 remain |
+| Filesystem FastAPI receiver | Easy inspection and playback | One-device demo only; no production retention or scaling |
+| Shared demo token | Minimal access boundary | Not user authentication or production security |
+
+## Appendix A. Spec-to-design traceability
+
+The spec owns the requirement text. This appendix maps every agreed ID to its
+primary design section and current evidence; it does not create new
+requirements.
+
+| IDs | Primary design location | Current status |
+| --- | --- | --- |
+| A1, A2 | Sections 2, 3, 11 | Explicit Start/Stop and session-level lifecycle are implemented; session Complete is not overall demo completion, and end-to-end proof remains incomplete |
+| A3, A5 | Sections 1, 13 | Implemented as scope guardrails |
+| A4 | Sections 1, 2, 11 | The supported board completed the prior exact-`466c826` FATFS capture/upload run; remaining acceptance evidence is incomplete |
+| B1, B3, B4 | Sections 4, 11 | Historical evidence remains preserved; the prior exact-`466c826` primary `esp32s3-dev-273453801` kept the stereo PCM path and passed K4 across all 14 boundaries with operator result exactly `No findings` |
+| B2 | Sections 1, 4, 6 | Implemented 16 kHz, PCM16, two-channel path |
+| B5 | Sections 4, 5, 9, 11, 12 | Established / Pass for exact `0b080e55`: the complete 16-of-24 task census passed in `1,648 us` with capture 7/7 above every listed live non-capture task, two distinct `swdraw` tasks at 3/3, permitted `wifi_retry` count 0, required startup ordering, loaded capture/display/rotation/upload checks, zero capture-path failures, terminal gaps/overflows zero, and repeated K4/K5/K9 passes. The two stopped procedures remain preserved as failed history |
+| B6, B7 | Sections 4, 9, 11 | The prior exact-`466c826` primary delivered exact ordered indexes `1..15` with no loss/reorder/checksum failure and K4 `No findings`; exact sample-level F8 proof remains open |
+| B8 | Sections 1, 13 | Implemented by absence of DSP |
+| C1, C5 | Sections 1, 4, 13 | Implemented uncompressed first proof |
+| C2, C3, C4 | Sections 1, 13 | Future gates only; no codec is present |
+| D1, D8 | Sections 4, 10 | Nominal fixed whole-buffer target remains implemented; the prior exact-`466c826` primary produced fourteen full 10.048-second/643,072-byte segments at 10.049692-second mean cadence |
+| D2, D3, D5, D7 | Sections 4, 11 | FIFO lifecycle and unchanged duration decision are implemented; the prior exact-`466c826` primary retained exact order with no duplicate/reorder and passed K4 boundary listening |
+| D4 | Sections 4, 5, 9 | Closed-only durability, strict validation, and reservations implemented; physical active/unfinished-WAV exclusion unverified |
+| D6 | Sections 4, 6, 8 | The prior exact-`466c826` primary Stop produced and delivered nonempty 512 ms/32,768-byte PCM partial index 15; exact sample-level admission-boundary behavior remains incomplete under F8 |
+| E1, E2 | Sections 5, 10 | Implemented STA auto-connect configuration |
+| E3 | Sections 3, 5, 12 | Passed through the prior exact-`466c826` post-flash Connecting/Start-disabled followed by Connected/Ready/Start-enabled evidence |
+| E4, E5, E7 | Sections 4, 5, 8, 9 | The prior exact-`466c826` primary passed E5/E7 with ACKs during continued recording and exact FIFO indexes `1..15`; E4 outage behavior remains unverified and K8 is unrun |
+| E9 | Sections 3, 4, 5, 8, 11 | Exact-identity retry/error source paths and the bounded connected-timeout retry policy are implemented. Exact-candidate auxiliary run `esp32s3-dev-994774787` physically retained, retried, ACKed, and cleaned the same timed-out identity without FIFO overtaking; visual error-latch persistence, repeated/offline policies, and the wider fault matrix remain unverified, so E9 is not fully established |
+| E6 | Sections 2, 6 | Implemented HTTP POST only |
+| E8 | Sections 4, 5, 9, 11, 12 | Prior short checkpoints passed `14/14` and `9/9`, but the August 10 exact-current 30-minute default arm passed only `160/182`; its sole-variable `WIFI_PS_NONE` comparison passed `173/183` and was rejected. Clean candidate `esp32s3-dev-261994791` passed only `69/78`. Exact `c7a0bfa` then passed `467/479`, with twelve failures and a `17,815 ms` maximum. K6 passed in that run with pending peak 2, but E8 still failed and reliable normal-link E8 behavior remains open |
+| E10 | Sections 2, 10 | Same-LAN HTTP implemented; public use requires HTTPS |
+| F1 | Sections 4, 6, 8, 12 | Partial/unverified; the prior exact-`466c826` primary `1..15` and secondary `1..7` strengthen qualified run-scoped retention-through-ACK/cleanup support, while wider power-loss durability remains incomplete |
+| F2 | Sections 6, 8, 12 | Implemented and physically passed in the prior exact-`466c826` checkpoint through exact ACK-driven cleanup for primary `1..15` and secondary `1..7`; cleanup-failure retry remains physically untested |
+| F3 | Sections 5, 8, 12 | Partial/unverified; canonical/tmp recovery and non-formatting FATFS mount failure exist, but the observed post-panic zero-free-space state and failed SHA leave filesystem-wide corruption recovery unresolved |
+| F4 | Section 8 | Intentional demo limitation |
+| F5 | Sections 4, 5, 8, 12 | Partial/unverified; the prior exact-`466c826` primary/secondary sets strengthen qualified run-scoped no-loss support, while observed post-panic FATFS corruption leaves wider power-loss/filesystem preservation incomplete |
+| F6 | Sections 8, 12 | Implemented/unverified with preserved historical `esp32s3-dev-430086770` storage-exhaustion support; the prior exact-`466c826` run did not exercise exhaustion |
+| F7 | Sections 8, 11, 12 | Partial/unverified; the prior exact-`466c826` FATFS boot usable-space precondition passed at 7,237,632 bytes, but K8's 60-second outage/catch-up run is deferred and remains unrun |
+| F8 | Sections 3, 4, 8 | Exact mutex-protected PSRAM publication boundary, writer drain, discard-only I2S, and non-LVGL Stop command path are implemented; prior exact-`466c826` Stop/final-partial timing has physical support, while exact sample evidence remains incomplete |
+| G1, G2 | Sections 3, 12 | Implemented Start/Stop only; playback absent |
+| G3 | Sections 3, 5, 11, 12 | Connecting and Connected passed prior exact-`466c826` observation, but controlled Offline presentation was not exercised; G3 remains incomplete |
+| G5 | Sections 3, 5, 11, 12 | Prior exact-`466c826` structured/display count agreement supports the count presentation, but retry/error persistence and induced failure behavior remain unrun; complete G5 remains Not Established |
+| G6, G7 | Sections 3, 5, 11, 12 | Prior exact-`466c826` ACK/cleanup and Complete `15/0` pass G7 run-scoped; exact `c7a0bfa` repeated ACK/cleanup through index 480 and operator-observed Complete `480/0`. Unobserved `Stopped · finalizing` leaves G6 Not Established |
+| G4, G8 | Sections 3, 12 | In the prior exact-`466c826` primary, G4 passed through observed Recording and G8/K9 passed the controlled sleep, one-double-tap, no-command, Recording/count-match procedure |
+| G9 | Sections 3, 8, 11, 12 | Passed run-scoped: the prior exact-`466c826` secondary `esp32s3-dev-520476772` started after primary Complete with reset counts and drained exact `1..7`. Pre-Complete rejection and Wi-Fi-lost-after-Complete were not exercised; index-1-only is not a requirement |
+| H1, H7, H8, H9 | Sections 1, 7 | Implemented minimal one-device receiver scope |
+| H2 | Sections 4, 8, 12 | Partial; the prior exact-`466c826` primary and secondary IDs were distinct within one boot, but boot-relative identity is not guaranteed unique across reboot |
+| H3 | Sections 6, 7, 11, 12 | The prior exact-`466c826` sessions each reset to index 1 and produced exact ordered sets; receiver namespaces remain implemented/tested, while H2's cross-reboot gap is separate |
+| H4 | Sections 6, 7, 11, 12 | Implemented and receiver-tested: checksum-matching truncated or structurally inconsistent canonical PCM WAV bodies are rejected before artifact creation or acknowledgment; the full receiver gate passes 39 tests, without implying physical-board or demo-wide verification |
+| H5, H6 | Sections 6, 7, 11 | Implemented and receiver-tested, including exact original run identity, alias/path containment, preserved metadata, and diagnostic-only checksum conflicts without duplicate/replaced audio |
+| I1, I2 | Section 10 | Implemented local ESP-IDF configuration; no provisioning UI |
+| I3 | Sections 9, 10, 11, 12 | Implemented / Unverified; exact `c7a0bfa` physically passed the normal-path boot/initial-connect/session scan with zero exact configured SSID/password/token occurrences, zero exact-tag ESP-IDF `wifi` records, and the network-neutral station-start record present. No disconnect/reconnect occurred, so the required reconnect lifecycle and repeated privacy scan remain unrun and I3 does not pass |
+| I4 | Sections 6, 10, 11 | Implemented demo-token boundary with fail-closed receiver tests |
+| I5, I6 | Sections 3, 4, 8 | Prior exact-`466c826` physical evidence shows explicit Start, awake Recording, one Stop, and nonempty final-partial delivery; exact F8 sample-admission proof and Offline/local-recording presentation remain incomplete |
+| I7, I8 | Sections 7, 10 | Implemented raw-audio/manual-retention demo boundary |
+| J1, J2, J3, J5 | Sections 1, 5, 9, 13 | J1-J3 remain fixed scope constraints. The prior bounded memory correction and exact-`0b080e55` regression retain J5 support. The August 10 power-save diagnostic was evidence-driven but explicit `WIFI_PS_NONE` failed E8/K6 and was not adopted. No heap threshold, broad memory-safety claim, or allocation/retry failure proof is inferred |
+| J4 | Sections 5, 9, 11 | Pass with qualification: the exact-`0b080e55` loaded regression repeated target-board capture, display, FATFS rotation, Wi-Fi, sequential snapshot upload, and receiver operation with zero capture-path failures. Wider demo acceptance remains open |
+| K1, K2, K3, K4 | Sections 9, 11 | The prior exact-`466c826` primary remains the recorded K1-K4 pass. Exact `c7a0bfa` independently repeats K1-K3 with `4,816,645 ms`, exact device/receiver indexes `1..480`, and a 5 ms duration difference. Its lossless ordered PCM integrity check is not listening evidence, so K4 was not established for that run |
+| K5, K6, K7 | Sections 5, 8, 9, 11 | The prior exact-`466c826` primary remains a recorded K5-K7 pass, and exact `0b080e55` repeated K5. Exact `c7a0bfa` repeats K6/K7: pending peaked at 2 and reached terminal zero 1,996 ms after Stop, and the 3,648 ms final partial ACKed in 1,996 ms. Its 478 pre-Stop ACKs are device-side concurrency support only; absent mid-run visible Recording/count evidence, K5 is Not Established for that run. This K6 pass does not erase the documented E8 reliability failures |
+| K8 | Sections 5, 8, 11, 12 | The prior exact-`466c826` usable-space precondition passed at 7,237,632 bytes; exact `c7a0bfa` did not disconnect Wi-Fi. The separate 60-second outage/catch-up run is explicitly deferred, unrun, and unverified |
+| K9 | Sections 3, 9, 11, 12 | Passed in the prior exact-`466c826` primary, repeated at exact `0b080e55`, and repeated again in clean candidate `esp32s3-dev-261994791`. Exact `c7a0bfa` did not perform the sleep/double-tap procedure, so it adds no K9 evidence |
