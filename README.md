@@ -20,6 +20,78 @@ Configuration**:
 - Device ID
 - Collection token
 
+### VS Code setup walkthrough
+
+The following steps use the ESP-IDF extension for Visual Studio Code.
+
+<details>
+<summary>1. Select the serial port</summary>
+
+Open the Command Palette and choose **ESP-IDF: Select Port to Use**.
+
+![Select the ESP-IDF port command](docs/images/vscode-setup/01-select-port-command.png)
+
+Select the serial port connected to the board. Its exact name may differ by
+computer.
+
+![Select the connected ESP32 serial port](docs/images/vscode-setup/02-select-serial-port.png)
+
+</details>
+
+<details>
+<summary>2. Select the ESP32-S3 target</summary>
+
+Open the Command Palette and choose **ESP-IDF: Set Espressif Device Target**.
+
+![Open the ESP-IDF target command](docs/images/vscode-setup/03-set-target-command.png)
+
+Select the connected **ESP32-S3** target.
+
+![Select the ESP32-S3 target](docs/images/vscode-setup/04-select-esp32s3-target.png)
+
+</details>
+
+<details>
+<summary>3. Configure the project locally</summary>
+
+Open **ESP-IDF: SDK Configuration Editor (Menuconfig)**.
+
+![Open the SDK Configuration Editor](docs/images/vscode-setup/05-open-sdk-configuration.png)
+
+Search for `runtime`, then enter the Wi-Fi credentials, receiver URL, device
+ID, and collection token under **Project Runtime Configuration**. Keep real
+credentials and tokens only in the ignored local `sdkconfig`.
+
+![Configure the project runtime values](docs/images/vscode-setup/06-runtime-configuration.png)
+
+</details>
+
+<details>
+<summary>4. Build the firmware</summary>
+
+Run **ESP-IDF: Build Your Project**.
+
+![Run the ESP-IDF build command](docs/images/vscode-setup/07-build-project.png)
+
+A successful build displays the firmware memory-usage summary.
+
+![ESP-IDF build memory-usage summary](docs/images/vscode-setup/08-build-result.png)
+
+</details>
+
+<details>
+<summary>5. Flash the firmware</summary>
+
+Run **ESP-IDF: Flash (UART) Your Project**.
+
+![Run the ESP-IDF UART flash command](docs/images/vscode-setup/09-flash-project.png)
+
+Ordinary firmware flashing preserves pending audio in the storage partition.
+Do not select **Erase Flash Memory from Device** unless an intentional,
+operator-approved reset is required and no pending audio must survive.
+
+</details>
+
 The current same-LAN receiver URL is:
 
 ```text
